@@ -27,7 +27,7 @@ impl Platform {
     pub fn name(self) -> &'static str {
         match self {
             Self::Ios => "ios",
-            Self::Tv => "tvos",
+            Self::Tv => "tv",
             Self::Mac => "mac",
         }
     }
@@ -83,7 +83,6 @@ impl Release {
     }
     pub fn check(&self, platform: Platform) -> Result<()> {
         ensure!(self.platform == platform, "Wrong Exia platform.");
-        let mac = platform == Platform::Mac;
         version(&self.version)?;
         version(&self.min_os)?;
         ensure!(
@@ -94,10 +93,13 @@ impl Release {
                 && self.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
             "Incomplete release information."
         );
-        let platform = platform.name();
-        let ext = if mac { "dmg" } else { "ipa" };
+        let filename = match platform {
+            Platform::Ios => format!("Exia-{}.ipa", self.version),
+            Platform::Tv => format!("Exia-tvOS-{}.ipa", self.version),
+            Platform::Mac => format!("Exia-{}.dmg", self.version),
+        };
         ensure!(
-            self.url == format!("{HOST}/{platform}/Exia-{}.{ext}", self.version),
+            self.url == format!("{HOST}/{}/{filename}", platform.name()),
             "This release is outside the Exia download site."
         );
         Ok(())
@@ -162,13 +164,19 @@ fn client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(300))
         .build()?)
 }
-async fn feed(name: &str) -> Result<Vec<u8>> {
+async fn feed(url: &str) -> Result<Option<Vec<u8>>> {
     let mut response = client()?
-        .get(format!("{HOST}/{name}/latest.json"))
+        .get(url)
+        .header(
+            reqwest::header::USER_AGENT,
+            concat!("Exia-Connect/", env!("CARGO_PKG_VERSION")),
+        )
         .timeout(Duration::from_secs(18))
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     ensure!(response.status() == 200, "Release feed unavailable.");
     let mut buf = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -178,37 +186,63 @@ async fn feed(name: &str) -> Result<Vec<u8>> {
         );
         buf.extend_from_slice(&chunk);
     }
-    Ok(buf)
+    Ok(Some(buf))
 }
+
 pub async fn connect_update() -> Result<Option<(String, String)>> {
     #[derive(Deserialize)]
-    struct ConnectRelease {
-        version: String,
-        platforms: Vec<String>,
+    struct Asset {
+        name: String,
+        state: String,
+        size: u64,
     }
-    let record: ConnectRelease = serde_json::from_slice(&feed("connect").await?)?;
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "macOS-arm64",
-        ("macos", "x86_64") => "macOS-x86_64",
-        ("windows", "x86_64") => "Windows-x64",
+    #[derive(Deserialize)]
+    struct ConnectRelease {
+        tag_name: String,
+        assets: Vec<Asset>,
+        prerelease: bool,
+        draft: bool,
+    }
+    let installer = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "Exia-Connect-macOS-arm64.zip",
+        ("windows", "x86_64") => "Exia-Connect-Windows-x64.exe",
         _ => return Ok(None),
     };
-    if version(&record.version)? <= version(env!("CARGO_PKG_VERSION"))?
-        || !record.platforms.iter().any(|s| s == platform)
+    // GitHub returns 404 until the first stable release. Keep preview builds opt-in.
+    let Some(bytes) =
+        feed("https://api.github.com/repos/tronschell/exia-connect/releases/latest").await?
+    else {
+        return Ok(None);
+    };
+    let record: ConnectRelease = serde_json::from_slice(&bytes)?;
+    let Some(tag) = record.tag_name.strip_prefix('v') else {
+        return Ok(None);
+    };
+    if record.draft
+        || record.prerelease
+        || version(tag)? <= version(env!("CARGO_PKG_VERSION"))?
+        || !record
+            .assets
+            .iter()
+            .any(|a| a.name == installer && a.state == "uploaded" && a.size > 0)
     {
         return Ok(None);
     }
-    let url = format!(
-        "{HOST}/connect/{}/Exia-Connect-{platform}.zip",
-        record.version
-    );
-    Ok(Some((record.version, url)))
+    // Construct only the expected repository URL. Never open a URL supplied by a feed.
+    let url =
+        format!("https://github.com/tronschell/exia-connect/releases/download/v{tag}/{installer}");
+    Ok(Some((tag.into(), url)))
 }
-pub async fn latest(platform: Platform) -> Result<Release> {
-    let mut r: Release = serde_json::from_slice(&feed(platform.name()).await?)?;
+
+pub async fn latest(platform: Platform) -> Result<Option<Release>> {
+    let url = format!("{HOST}/{}/latest.json", platform.name());
+    let Some(bytes) = feed(&url).await? else {
+        return Ok(None);
+    };
+    let mut r: Release = serde_json::from_slice(&bytes)?;
     r.platform = platform;
     r.check(platform)?;
-    Ok(r)
+    Ok(Some(r))
 }
 
 pub struct Package {

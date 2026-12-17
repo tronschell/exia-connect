@@ -379,7 +379,11 @@ impl View {
         let available = self.releases.for_device(d);
         let mut blocked = self.working || available.is_none();
         let mut label = if available.is_none() {
-            "Unavailable"
+            if d.tv && self.releases.tv_missing {
+                "No tvOS release"
+            } else {
+                "Check failed"
+            }
         } else {
             "Install Exia"
         };
@@ -580,18 +584,21 @@ impl View {
                 line = line.child(mono(format!("{}%", t.percent())));
                 group = group.child(rule()).child(line).child(meter(*t));
             } else {
+                let (label, accessible) = if self.releases.mac.is_some() {
+                    ("Download", "Download Exia for Mac")
+                } else if self.releases.mac_missing {
+                    ("No Mac release", "No Mac release")
+                } else {
+                    ("Check failed", "Mac release check failed")
+                };
                 let mut button = Button::new("mac")
                     .rounded(px(20.))
                     .small()
                     .h(px(36.))
                     .px_4()
                     .tab_stop(true)
-                    .label(if self.releases.mac.is_some() {
-                        "Download"
-                    } else {
-                        "Unavailable"
-                    })
-                    .accessibility_label("Download Exia for Mac")
+                    .label(label)
+                    .accessibility_label(accessible)
                     .disabled(self.working || self.releases.mac.is_none());
                 if let Some(r) = self.releases.mac.clone() {
                     button =

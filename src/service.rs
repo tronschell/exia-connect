@@ -23,6 +23,8 @@ pub struct Config {
     pub ios: Option<Release>,
     pub tv: Option<Release>,
     pub mac: Option<Release>,
+    pub tv_missing: bool,
+    pub mac_missing: bool,
 }
 impl Config {
     pub fn for_device(&self, d: &Device) -> Option<&Release> {
@@ -182,31 +184,35 @@ impl Service {
         }
     }
     async fn check(&mut self) {
-        async fn get(p: Platform) -> Option<Release> {
-            if p == Platform::Mac && !cfg!(target_os = "macos") {
-                return None;
-            }
-            release::latest(p).await.ok()
-        }
         let (ios, tv, mac, desktop) = tokio::join!(
-            get(Platform::Ios),
-            get(Platform::Tv),
-            get(Platform::Mac),
+            release::latest(Platform::Ios),
+            release::latest(Platform::Tv),
+            async {
+                if cfg!(target_os = "macos") {
+                    release::latest(Platform::Mac).await
+                } else {
+                    Ok(None)
+                }
+            },
             release::connect_update()
         );
         if let Ok(update) = desktop {
             self.current.desktop = update;
         }
         self.last_check = Some(Instant::now());
-        let ok = ios.is_some();
-        if ok {
-            self.current.ios = ios;
+        let ok = matches!(ios, Ok(Some(_)));
+        // A 404 means the platform has no published download. Preserve the last
+        // known good release only on a transient network or validation error.
+        if let Ok(release) = ios {
+            self.current.ios = release;
         }
-        if tv.is_some() {
-            self.current.tv = tv;
+        self.current.tv_missing = matches!(tv, Ok(None));
+        self.current.mac_missing = matches!(mac, Ok(None));
+        if let Ok(release) = tv {
+            self.current.tv = release;
         }
-        if mac.is_some() {
-            self.current.mac = mac;
+        if let Ok(release) = mac {
+            self.current.mac = release;
         }
         self.send(Event::Releases(self.current.clone(), ok));
     }
