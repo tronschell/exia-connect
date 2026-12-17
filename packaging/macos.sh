@@ -14,6 +14,7 @@ work=$(mktemp -d "$PWD/target/pack.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 app="$work/Exia Connect.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp LICENSE licenses/LGPL-2.1.txt licenses/NOTICES.md "$app/Contents/Resources/"
 iconutil -c icns "$CONNECT_ICONSET" -o "$app/Contents/Resources/Exia.icns"
 install -m 755 "target/$profile/exia-connect" "$app/Contents/MacOS/Exia Connect"
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -39,7 +40,7 @@ fi
 codesign --verify --deep --strict "$app"
 setup="$work/Install Exia Connect.app"
 mkdir -p "$setup/Contents/MacOS" "$setup/Contents/Resources/Install"
-cp "$app/Contents/Resources/Exia.icns" "$setup/Contents/Resources/"
+cp "$app/Contents/Resources/Exia.icns" LICENSE licenses/LGPL-2.1.txt licenses/NOTICES.md "$setup/Contents/Resources/"
 install -m 755 "target/$profile/exia-connect" "$setup/Contents/MacOS/Install Exia Connect"
 cp "$app/Contents/Info.plist" "$setup/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string com.projectexia.connect.setup "$setup/Contents/Info.plist"

@@ -1,5 +1,7 @@
 # Exia Connect
 
+[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.1.0/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.1.0/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.1.0)
+
 Exia Connect is a macOS and Windows utility for installing and updating Exia on Apple devices. Keep it in the menu bar or system tray to track downloads, check for updates and automatically renew signatures.
 
 <p align="center">
@@ -10,10 +12,12 @@ Exia Connect is a macOS and Windows utility for installing and updating Exia on 
   <sub>Prototype screenshots with example devices</sub>
 </p>
 
-## Build from source
+## Get started
 
-With Rust installed, run `cargo run --locked`. Connect an iPhone or iPad by USB and tap **Trust**. Windows needs Apple Devices. Apple TV requires pairing in Xcode on a Mac and an available tvOS release.
+Open the installer and click **Install**. Connect your iPhone or iPad by USB, tap **Trust**, then choose **Install Exia**. Windows needs Apple Devices. Apple TV requires pairing in Xcode on a Mac and an available tvOS release.
 
 Connect downloads available releases separately. Signing requires an Apple Account and uses [isideload](https://github.com/nab138/isideload) with `ani.iloader.app` for authentication metadata. Auto-renewal requires an active session and a reachable device.
+
+To build from source, install Rust and run `cargo run --locked`.
 
 The [MIT license](LICENSE) covers Connect’s source code. It excludes the Exia player and branding.
