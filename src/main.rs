@@ -80,7 +80,7 @@ fn main() -> Result<()> {
                 size(px(524.), px(494.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(470.), px(410.))),
+            window_min_size: Some(size(px(470.), px(330.))),
             app_id: Some("com.projectexia.connect".into()),
             titlebar: Some(TitlebarOptions {
                 title: Some("Exia Connect".into()),

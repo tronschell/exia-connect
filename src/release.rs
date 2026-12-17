@@ -142,18 +142,20 @@ impl Release {
             accept(&data)?;
         }
         ensure!(
-            n == self.size
-                && digest
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-                    == self.sha256,
+            n == self.size && digest_hex(digest) == self.sha256,
             "Exia’s file failed verification. Nothing was installed."
         );
         dest.sync_all()?;
         Ok(())
     }
+}
+
+fn digest_hex(digest: Sha256) -> String {
+    digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn client() -> Result<reqwest::Client> {
@@ -323,33 +325,36 @@ pub async fn save_mac(r: &Release, progress: impl Fn(Transfer)) -> Result<PathBu
         status.status.success(),
         "Gatekeeper could not verify this Mac installer."
     );
-    let path = folder.join(format!("Exia-{}.dmg", r.version));
-    // Reveal a previously verified download without overwriting a user's file.
-    if let Ok(meta) = fs::symlink_metadata(&path)
-        && meta.is_file()
-        && meta.len() == r.size
-    {
-        let mut f = File::open(&path)?;
-        let mut digest = Sha256::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let count = f.read(&mut buf)?;
-            if count == 0 {
-                break;
-            }
-            digest.update(&buf[..count]);
+    // An earlier build can have the same marketing version. Keep it intact and
+    // use the build number when the plain filename is already taken.
+    for filename in [
+        format!("Exia-{}.dmg", r.version),
+        format!("Exia-{} ({}).dmg", r.version, r.build),
+    ] {
+        let path = folder.join(filename);
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.file,
+            Err(e) => return Err(e.error).context("Can’t save Exia to Downloads."),
         }
-        if digest
-            .finalize()
-            .iter()
-            .map(|v| format!("{v:02x}"))
-            .collect::<String>()
-            == r.sha256
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+            && meta.len() == r.size
+            && let Ok(mut f) = File::open(&path)
         {
-            return Ok(path);
+            let mut digest = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let count = f.read(&mut buf)?;
+                if count == 0 {
+                    break;
+                }
+                digest.update(&buf[..count]);
+            }
+            if digest_hex(digest) == r.sha256 {
+                return Ok(path);
+            }
         }
     }
-    temp.persist_noclobber(&path)
-        .context("Can’t save this file. Check Downloads for an existing copy.")?;
-    Ok(path)
+    bail!("Move the older Exia installers out of Downloads, then try again.")
 }

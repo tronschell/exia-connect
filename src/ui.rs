@@ -33,6 +33,8 @@ pub struct View {
     _listener: Task<()>,
     icon: Arc<Image>,
     rows: Vec<Row>,
+    scanned: bool,
+    fitted_height: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
     // Only keep disconnected devices in memory for the current session.
     disconnected: Vec<Row>,
     needs_attention: Option<String>,
@@ -146,6 +148,8 @@ impl View {
                 include_bytes!(concat!(env!("OUT_DIR"), "/mark.png")).to_vec(),
             )),
             rows: vec![],
+            scanned: false,
+            fitted_height: Default::default(),
             disconnected: vec![],
             needs_attention: None,
             pending: None,
@@ -177,6 +181,7 @@ impl View {
                 self.disconnected
                     .retain(|old| !rows.iter().any(|r| r.device.id() == old.device.id()));
                 self.rows = rows;
+                self.scanned = true;
             }
             Event::Releases(releases, ok) => {
                 self.offline = !ok;
@@ -537,7 +542,12 @@ impl View {
                     cx.listener(move |v, _, w, cx| v.install(dest.clone(), r.clone(), w, cx)),
                 );
             }
-            line = line.child(button);
+            let offered = available.filter(|_| matches!(label, "Install Exia" | "Update"));
+            if let Some(r) = offered {
+                button =
+                    button.accessibility_label(format!("{label} on {} · {}", d.name, r.label()));
+            }
+            line = line.child(release_action(button, offered));
         }
         let mut group = column().child(line);
         if let Some((_, _, Some(t))) = active {
@@ -601,12 +611,15 @@ impl View {
                     .accessibility_label(accessible)
                     .disabled(self.working || self.releases.mac.is_none());
                 if let Some(r) = self.releases.mac.clone() {
+                    button = button.accessibility_label(format!("{accessible} · {}", r.label()));
                     button =
                         button.on_click(cx.listener(move |v, _, _, cx| {
                             v.submit(Action::DownloadMac(r.clone()), cx)
                         }));
                 }
-                group = group.child(rule()).child(line.child(button));
+                group = group
+                    .child(rule())
+                    .child(line.child(release_action(button, self.releases.mac.as_ref())));
             }
         }
         #[cfg(windows)]
@@ -725,9 +738,25 @@ fn remaining(days: u64) -> String {
 fn rule() -> Div {
     div().h(px(1.)).bg(rgb(LINE)).w_full()
 }
+fn release_action(button: Button, release: Option<&Release>) -> Div {
+    column()
+        .flex_none()
+        .items_center()
+        .gap(px(3.))
+        .child(button)
+        .when_some(release, |stack, release| {
+            stack.child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .text_color(rgb(MUTED))
+                    .child(release.label()),
+            )
+        })
+}
 fn base_row(icon: IconName, name: String, sub: Option<String>) -> Div {
     row()
-        .h(px(68.))
+        .h(px(78.))
         .gap_3()
         .child(Icon::new(icon).with_size(px(22.)))
         .child(
@@ -829,7 +858,29 @@ impl Render for View {
         if let Some(m) = &self.message {
             body = body.child(caption(m.clone()).text_color(rgb(MINT)));
         }
+        let last_height = self.fitted_height.clone();
+        let ready = self.scanned;
         div()
+            .on_children_prepainted(move |children, window, cx| {
+                if !ready || window.is_fullscreen() || window.is_maximized() {
+                    return;
+                }
+                let Some(body) = children.first() else { return };
+                let viewport = window.viewport_size();
+                // Stop fitting after a manual resize. Allow a pixel of rounding at fractional DPI.
+                if let Some(previous) = last_height.get()
+                    && (f32::from(viewport.height) - f32::from(previous)).abs() > 1.
+                {
+                    return;
+                }
+                let height = px(f32::from(body.size.height).ceil().clamp(330., 640.));
+                last_height.set(Some(height));
+                if (f32::from(viewport.height) - f32::from(height)).abs() > 1. {
+                    window.defer(cx, move |window, _| {
+                        window.resize(size(viewport.width, height));
+                    });
+                }
+            })
             .id("window")
             .size_full()
             .overflow_y_scroll()
