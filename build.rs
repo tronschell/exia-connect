@@ -1,0 +1,78 @@
+use resvg::{tiny_skia, usvg};
+use std::{env, fs, path::PathBuf};
+
+fn png(mark: &usvg::Tree, size: u32) -> Vec<u8> {
+    let mut canvas = tiny_skia::Pixmap::new(size, size).unwrap();
+    let scale = size as f32 / mark.size().width();
+    resvg::render(
+        mark,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut canvas.as_mut(),
+    );
+    canvas.encode_png().expect("Render Connect icon")
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=assets/mark.svg");
+    let mark = usvg::Tree::from_data(include_bytes!("assets/mark.svg"), &usvg::Options::default())
+        .expect("Parse Connect icon");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("mark.png"), png(&mark, 256)).unwrap();
+
+    let mut cc = cc::Build::new();
+    match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
+        "macos" => {
+            println!("cargo:rerun-if-changed=native/tray.m");
+            cc.file("native/tray.m")
+                .flag("-fobjc-arc")
+                .compile("connect_tray");
+            println!("cargo:rustc-link-lib=framework=AppKit");
+            println!("cargo:rerun-if-env-changed=CONNECT_ICONSET");
+            if let Some(folder) = env::var_os("CONNECT_ICONSET") {
+                let folder = PathBuf::from(folder);
+                fs::create_dir_all(&folder).unwrap();
+                for size in [16, 32, 128, 256, 512] {
+                    for (suffix, scale) in [("", 1), ("@2x", 2)] {
+                        let name = format!("icon_{size}x{size}{suffix}.png");
+                        fs::write(folder.join(name), png(&mark, size * scale)).unwrap();
+                    }
+                }
+            }
+        }
+        "windows" => {
+            println!("cargo:rerun-if-changed=native/tray.c");
+            cc.file("native/tray.c").compile("connect_tray");
+            for lib in ["shell32", "user32", "gdi32", "comctl32", "ole32", "uuid"] {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+            #[cfg(windows)]
+            windows_icon(&mark, &out);
+        }
+        _ => panic!("Exia Connect supports macOS and Windows."),
+    }
+}
+
+#[cfg(windows)]
+fn windows_icon(mark: &usvg::Tree, out: &std::path::Path) {
+    // A single ICO directory followed by PNG frames in increasing size.
+    let sizes = [16u32, 24, 32, 48, 64, 128, 256];
+    let mut ico = vec![0, 0, 1, 0, sizes.len() as u8, 0];
+    let mut data = Vec::new();
+    for size in sizes {
+        let frame = png(mark, size);
+        let offset = 6 + 16 * sizes.len() + data.len();
+        ico.extend([size as u8, size as u8, 0, 0, 1, 0, 32, 0]);
+        ico.extend((frame.len() as u32).to_le_bytes());
+        ico.extend((offset as u32).to_le_bytes());
+        data.extend(frame);
+    }
+    ico.extend(data);
+    let icon = out.join("connect.ico");
+    fs::write(&icon, ico).unwrap();
+    let rc = out.join("connect.rc");
+    let path = icon.to_string_lossy().replace('\\', "/");
+    fs::write(&rc, format!("101 ICON \"{path}\"\n")).unwrap();
+    embed_resource::compile(rc, embed_resource::NONE)
+        .manifest_optional()
+        .expect("Embed the Connect icon");
+}

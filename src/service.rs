@@ -1,0 +1,399 @@
+use crate::{
+    account::{Account, Challenge},
+    device::{self, Device},
+    installer,
+    release::{self, Platform, Release, Transfer},
+};
+use anyhow::{Context, Result, ensure};
+use async_channel::{Receiver, Sender};
+use isideload::{
+    auth::apple_account::TwoFactorCallbackParams,
+    util::{keyring_storage::KeyringStorage, storage::SideloadingStorage},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant, SystemTime},
+};
+use zeroize::Zeroizing;
+
+#[derive(Default, Clone)]
+pub struct Config {
+    pub desktop: Option<(String, String)>,
+    pub ios: Option<Release>,
+    pub tv: Option<Release>,
+    pub mac: Option<Release>,
+}
+impl Config {
+    pub fn for_device(&self, d: &Device) -> Option<&Release> {
+        if d.tv {
+            self.tv.as_ref()
+        } else {
+            self.ios.as_ref()
+        }
+    }
+}
+
+pub struct Row {
+    pub device: Device,
+    pub installed: Option<(String, String)>,
+    pub expires: Option<SystemTime>,
+    pub blocked: bool,
+}
+pub enum Action {
+    Check,
+    Login(String, Zeroizing<String>, Option<(Device, Release)>),
+    SignOut,
+    Team(usize),
+    Install(Device, Release),
+    Auto(bool),
+    #[cfg(target_os = "macos")]
+    DownloadMac(Release),
+}
+pub enum Event {
+    Devices(Vec<Row>, Option<String>),
+    Releases(Config, bool),
+    Signing(Vec<String>, usize),
+    Challenge(TwoFactorCallbackParams, Challenge),
+    Progress(String, String, Option<Transfer>),
+    Message(String),
+    Failed(String),
+    Done,
+}
+
+// The key is a digest of the original target, never an Apple login or a password.
+// Only bind a receipt to an exact build that Connect has installed and verified.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct Receipt {
+    version: Release,
+    expires: SystemTime,
+}
+struct Plan {
+    receipt: Receipt,
+    next_attempt: Option<Instant>,
+}
+const THREE_DAYS: Duration = Duration::from_secs(3 * 86400);
+const POLL: Duration = Duration::from_secs(6 * 3600);
+const RENEWAL_STORE: &str = "com.projectexia.connect.renewals";
+
+fn receipt_key(bundle: &str, d: &Device) -> String {
+    Sha256::digest(format!("{bundle}/{}", d.id()))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn saved(bundle: &str, d: &Device) -> Option<Receipt> {
+    let data = KeyringStorage::new(RENEWAL_STORE.into())
+        .retrieve(&receipt_key(bundle, d))
+        .ok()??;
+    let r: Receipt = serde_json::from_str(&data).ok()?;
+    let platform = if d.tv { Platform::Tv } else { Platform::Ios };
+    r.version.check(platform).ok()?;
+    Some(r)
+}
+fn save(bundle: &str, d: &Device, r: Option<&Receipt>) -> bool {
+    let store = KeyringStorage::new(RENEWAL_STORE.into());
+    let key = receipt_key(bundle, d);
+    if let Some(r) = r {
+        serde_json::to_string(r).is_ok_and(|v| store.store(&key, &v).is_ok())
+    } else {
+        store.delete(&key).is_ok()
+    }
+}
+struct Service {
+    out: Sender<Event>,
+    signer: Option<Account>,
+    current: Config,
+    last_check: Option<Instant>,
+    plans: HashMap<String, Plan>,
+    auto: bool,
+}
+
+// Only the user's preference goes into the settings file, never Apple credentials.
+pub fn auto_preference() -> bool {
+    let Some(home) = std::env::home_dir() else {
+        return false;
+    };
+    match std::fs::read_to_string(home.join(".exia-connect-renewal")) {
+        Ok(v) => v == "on",
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+fn save_preference(automatic: bool) -> Result<()> {
+    use std::io::Write;
+    let home = std::env::home_dir().context("Missing home directory.")?;
+    let mut file = tempfile::NamedTempFile::new_in(&home)?;
+    file.write_all(if automatic { b"on" } else { b"off" })?;
+    file.persist(home.join(".exia-connect-renewal"))?;
+    Ok(())
+}
+pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
+    let (submit, inbox) = async_channel::bounded(2);
+    let (out, events) = async_channel::unbounded();
+    std::thread::Builder::new()
+        .name("connect".into())
+        .stack_size(12 * 1024 * 1024)
+        .spawn(move || {
+            let mut svc = Service {
+                auto,
+                signer: None,
+                out,
+                current: Config::default(),
+                last_check: None,
+                plans: HashMap::new(),
+            };
+            match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(svc.run(inbox)),
+                Err(_) => svc.send(Event::Failed(
+                    "Unable to start device support. Restart Connect.".into(),
+                )),
+            }
+        })
+        .expect("Unable to start Exia Connect");
+    (submit, events)
+}
+
+impl Service {
+    fn send(&self, event: Event) {
+        let _ = self.out.try_send(event);
+    }
+    async fn run(&mut self, inbox: Receiver<Action>) {
+        let mut timer = tokio::time::interval(Duration::from_secs(12));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                request=inbox.recv()=>{
+                    let Ok(action)=request else {break};
+                    if let Err(e)=self.handle(action).await {self.send(Event::Failed(crate::friendly::message(&e)));}
+                    self.send(Event::Done);
+                    timer.reset();
+                },
+                _=timer.tick()=>{
+                    let retry=if self.current.ios.is_none(){Duration::from_secs(300)}else{POLL};
+                    if self.last_check.is_none_or(|t|t.elapsed()>=retry) {self.check().await;}
+                    self.scan(true).await;
+                }
+            }
+        }
+    }
+    async fn check(&mut self) {
+        async fn get(p: Platform) -> Option<Release> {
+            if p == Platform::Mac && !cfg!(target_os = "macos") {
+                return None;
+            }
+            release::latest(p).await.ok()
+        }
+        let (ios, tv, mac, desktop) = tokio::join!(
+            get(Platform::Ios),
+            get(Platform::Tv),
+            get(Platform::Mac),
+            release::connect_update()
+        );
+        if let Ok(update) = desktop {
+            self.current.desktop = update;
+        }
+        self.last_check = Some(Instant::now());
+        let ok = ios.is_some();
+        if ok {
+            self.current.ios = ios;
+        }
+        if tv.is_some() {
+            self.current.tv = tv;
+        }
+        if mac.is_some() {
+            self.current.mac = mac;
+        }
+        self.send(Event::Releases(self.current.clone(), ok));
+    }
+    async fn scan(&mut self, background: bool) {
+        let mut rows = vec![];
+        let mut warning = None;
+        let mut due = vec![];
+        match device::list().await {
+            Ok(devices) => {
+                for d in devices {
+                    let mut blocked = false;
+                    let mut installed = None;
+                    let mut expires = None;
+                    let id = d.id();
+                    if let Some(signer) = &self.signer {
+                        let bundle = signer.bundle();
+                        match d.installed(&bundle).await {
+                            Ok(found) => {
+                                installed = found;
+                                if installed.is_some()
+                                    && !self.plans.contains_key(id)
+                                    && let Some(receipt) = saved(&bundle, &d)
+                                {
+                                    self.plans.insert(
+                                        id.into(),
+                                        Plan {
+                                            receipt,
+                                            next_attempt: None,
+                                        },
+                                    );
+                                }
+                                if let Some(plan) = self.plans.get(id) {
+                                    let r = &plan.receipt;
+                                    if installed.as_ref().is_some_and(|(v, b)| {
+                                        *v == r.version.version && *b == r.version.build
+                                    }) {
+                                        expires = Some(r.expires);
+                                        if background
+                                            && self.auto
+                                            && plan.next_attempt.is_none_or(|t| Instant::now() >= t)
+                                            && r.expires
+                                                .duration_since(SystemTime::now())
+                                                .unwrap_or_default()
+                                                <= THREE_DAYS
+                                        {
+                                            due.push((d.clone(), r.clone()));
+                                        }
+                                    } else {
+                                        self.plans.remove(id);
+                                        save(&bundle, &d, None);
+                                    }
+                                }
+                            }
+                            Err(_) => blocked = true,
+                        }
+                    }
+                    rows.push(Row {
+                        device: d,
+                        installed,
+                        expires,
+                        blocked,
+                    });
+                }
+            }
+            Err(e) => warning = Some(e.to_string()),
+        }
+        self.send(Event::Devices(rows, warning));
+        for (d, r) in due {
+            if let Err(e) = self.install(&d, &r.version, Some(r.expires)).await {
+                if let Some(plan) = self.plans.get_mut(d.id()) {
+                    plan.next_attempt = Some(Instant::now() + Duration::from_secs(3600));
+                }
+                self.send(Event::Failed(format!(
+                    "{} couldn’t renew. {}",
+                    d.name,
+                    crate::friendly::message(&e)
+                )));
+            }
+            self.send(Event::Done);
+        }
+    }
+    async fn install(
+        &mut self,
+        d: &Device,
+        r: &Release,
+        renewing: Option<SystemTime>,
+    ) -> Result<()> {
+        ensure!(
+            renewing.is_some() || self.current.for_device(d) == Some(r),
+            "Release changed. Check again."
+        );
+        let signer = self.signer.as_mut().context("Sign in to continue.")?;
+        let out = self.out.clone();
+        let expires = installer::install(d, r, signer, renewing, |title, transfer| {
+            let _ = out.try_send(Event::Progress(d.id.clone(), title.into(), transfer));
+        })
+        .await?;
+        let receipt = Receipt {
+            version: r.clone(),
+            expires,
+        };
+        let persisted = save(&signer.bundle(), d, Some(&receipt));
+        self.plans.insert(
+            d.id.clone(),
+            Plan {
+                receipt,
+                next_attempt: None,
+            },
+        );
+        if !persisted {
+            self.send(Event::Message(
+                "Installed. Renewal history is available for this session only.".into(),
+            ));
+        }
+        Ok(())
+    }
+    async fn handle(&mut self, action: Action) -> Result<()> {
+        match action {
+            Action::Check => {
+                self.check().await;
+                self.scan(false).await;
+            }
+            Action::Login(email, password, pending) => {
+                let tx = self.out.clone();
+                let account = tokio::time::timeout(
+                    Duration::from_secs(240),
+                    Account::login(email, password, move |options, reply| {
+                        let _ = tx.try_send(Event::Challenge(options, reply));
+                    }),
+                )
+                .await
+                .context("Sign-in timed out.")??;
+                let teams = account.teams();
+                let single = teams.len() == 1;
+                self.send(Event::Signing(teams, 0));
+                self.signer = Some(account);
+                self.plans.clear();
+                self.scan(false).await;
+                if single && let Some((d, r)) = pending {
+                    let bundle = self.signer.as_ref().unwrap().bundle();
+                    // The first click authorizes only a new install, never a silent app update.
+                    if d.installed(&bundle).await?.is_none() {
+                        self.install(&d, &r, None).await?;
+                        self.scan(false).await;
+                    }
+                }
+            }
+            Action::SignOut => {
+                self.signer = None;
+                self.plans.clear();
+                self.send(Event::Signing(vec![], 0));
+                self.scan(false).await;
+            }
+            Action::Team(i) => {
+                if let Some(account) = &mut self.signer {
+                    account.select(i)?;
+                    let teams = account.teams();
+                    self.plans.clear();
+                    self.send(Event::Signing(teams, i));
+                    self.scan(false).await;
+                }
+            }
+            Action::Auto(enable) => {
+                self.auto = enable;
+                save_preference(enable).context("Auto-renew changed for this session only.")?;
+            }
+            Action::Install(d, r) => {
+                self.install(&d, &r, None).await?;
+                self.scan(false).await;
+            }
+            #[cfg(target_os = "macos")]
+            Action::DownloadMac(r) => {
+                let path = release::save_mac(&r, |n| {
+                    self.send(Event::Progress(
+                        "mac".into(),
+                        "Downloading Exia".into(),
+                        Some(n),
+                    ))
+                })
+                .await?;
+                std::process::Command::new("/usr/bin/open")
+                    .arg("-R")
+                    .arg(path)
+                    .spawn()?;
+                self.send(Event::Message("Saved to Downloads".into()));
+            }
+        }
+        Ok(())
+    }
+}

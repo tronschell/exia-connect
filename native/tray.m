@@ -1,0 +1,102 @@
+#import <AppKit/AppKit.h>
+
+// AppKit receives only display names and status text on the GPUI main thread.
+@interface ExiaStatus : NSObject <NSMenuDelegate>
+@property(strong) NSStatusItem *item;
+@property(weak) NSWindow *window;
+@property BOOL busy;
+@property(strong) NSMutableArray<NSMenuItem *> *devices;
+@end
+static ExiaStatus *status;
+@implementation ExiaStatus
+- (void)show {
+    if (!self.window) return;
+    [NSApp unhide:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.window deminiaturize:nil];
+    [self.window makeKeyAndOrderFront:nil];
+}
+- (void)open:(id)sender { [self show]; }
+- (void)quit:(id)sender {
+    if (!self.busy) [NSApp terminate:nil];
+}
+- (NSMenu *)newMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Exia Connect"];
+    menu.delegate = self;
+    [self menuNeedsUpdate:menu];
+    return menu;
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    [menu removeAllItems];
+    menu.autoenablesItems = NO;
+    for (NSMenuItem *device in [self.devices copy]) [menu addItem:device.copy];
+    if (self.devices.count == 0)
+        [menu addItemWithTitle:@"No connected devices" action:nil keyEquivalent:@""].enabled = NO;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"Open Exia Connect" action:@selector(open:) keyEquivalent:@""].target = self;
+    NSMenuItem *quit = [menu addItemWithTitle:@"Quit Exia Connect" action:@selector(quit:) keyEquivalent:@"q"];
+    quit.target = self;
+    quit.enabled = !self.busy;
+}
+@end
+
+void connect_tray_clear(void) {status.devices=[NSMutableArray array];}
+void connect_tray_row(int kind,const char *label,const char *state,int yellow) {
+    if (!status) return;
+    NSString *name=[NSString stringWithUTF8String:label];
+    NSString *value=[NSString stringWithUTF8String:state];
+    NSString *title=[NSString stringWithFormat:@"%@    %@",name,value];
+    NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    NSString *symbol=kind==2 ? @"tv" : (kind==1 ? @"ipad" : @"iphone");
+    if (@available(macOS 11,*)) item.image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:symbol];
+    NSMutableAttributedString *text=[[NSMutableAttributedString alloc] initWithString:title
+        attributes:@{NSForegroundColorAttributeName:NSColor.labelColor,NSFontAttributeName:[NSFont menuFontOfSize:13]}];
+    NSColor *color=yellow ? [NSColor colorWithSRGBRed:244/255.0 green:196/255.0 blue:48/255.0 alpha:1] : NSColor.secondaryLabelColor;
+    [text addAttribute:NSForegroundColorAttributeName value:color range:NSMakeRange(title.length-value.length,value.length)];
+    item.attributedTitle=text;
+    item.enabled=NO;
+    [status.devices addObject:item];
+}
+
+int connect_tray_start(void *view) {
+    NSWindow *window = [(__bridge NSView *)view window];
+    if (!window) return 0;
+    status = [ExiaStatus new];
+    status.window = window;
+    status.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    NSStatusBarButton *button = status.item.button;
+    if (!button) return 0;
+    NSImage *icon = NSApp.applicationIconImage.copy;
+    icon.size = NSMakeSize(20,20);
+    button.image = icon;
+    button.toolTip = @"Exia Connect";
+    [button setAccessibilityLabel:@"Exia Connect"];
+    status.item.menu = [status newMenu];
+
+    // Provide the same commands from the application menu, including Command-Q.
+    // It stays accessible when a crowded menu bar has hidden our status icon.
+    NSMenu *main = NSApp.mainMenu ?: [[NSMenu alloc] initWithTitle:@""];
+    NSMenuItem *app = main.itemArray.firstObject;
+    if (!app) app = [main addItemWithTitle:@"Exia Connect" action:nil keyEquivalent:@""];
+    if (!app.submenu.numberOfItems) app.submenu = [status newMenu];
+    if (!NSApp.mainMenu) NSApp.mainMenu = main;
+    return 1;
+}
+int connect_tray_hide(void) {
+    if (!status.window || !status.item.button) return 0;
+    [status.window orderOut:nil];
+    return 1;
+}
+void connect_tray_reveal(void) {
+    // Defer the AppKit menu tracking loop until GPUI finishes its click handler.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSStatusBarButton *button = status.item.button;
+        if (button.window.visible) {
+            [button performClick:nil];
+        } else {
+            [status.item.menu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
+        }
+    });
+}
+void connect_tray_busy(int busy) { status.busy = busy != 0; }
+void connect_tray_show(void) { [status show]; }

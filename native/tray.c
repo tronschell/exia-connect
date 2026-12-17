@@ -1,0 +1,167 @@
+#define UNICODE
+#define _UNICODE
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+
+#define EXIA_TRAY_MSG (WM_APP + 0x375)
+static UINT taskbar_created;
+static NOTIFYICONDATAW icon;
+static BOOL exiting, busy, added;
+
+typedef struct {
+    WCHAR text[256];
+    int kind;
+    BOOL update;
+} DeviceRow;
+static DeviceRow devices[64];
+static int device_count;
+void connect_tray_clear(void) {device_count=0;}
+void connect_tray_row(int kind,const char *label,const char *state,int yellow) {
+    if (device_count >= (int)ARRAYSIZE(devices)) return;
+    DeviceRow *row=&devices[device_count];
+    row->kind=kind;
+    row->update=yellow;
+    WCHAR *line=row->text;
+    int used=MultiByteToWideChar(CP_UTF8,0,label,-1,line,140);
+    if(!used)return;
+    line[used-1]=L'\t';
+    if(MultiByteToWideChar(CP_UTF8,0,state,-1,line+used,116))device_count++;
+}
+// Keep native menu text, keyboard navigation and screen reader labels. A small
+// glyph identifies the device and marks available updates in Exia yellow.
+static HBITMAP device_symbol(const DeviceRow *row) {
+    BITMAPINFO info = {0};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = 16;
+    info.bmiHeader.biHeight = -16;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    DWORD *pixels = NULL;
+    HBITMAP image = CreateDIBSection(NULL,&info,DIB_RGB_COLORS,(void**)&pixels,NULL,0);
+    if (!image) return NULL;
+    COLORREF color = row->update ? RGB(244,196,48) : GetSysColor(COLOR_MENUTEXT);
+    DWORD ink = 0xff000000u | ((DWORD)GetRValue(color)<<16) |
+                ((DWORD)GetGValue(color)<<8) | GetBValue(color);
+    int left = row->kind==2 ? 0 : (row->kind==1 ? 2 : 4);
+    int top = row->kind==2 ? 3 : 1;
+    int right = 15-left, bottom = row->kind==2 ? 12 : 14;
+    for(int y=0;y<16;y++) for(int x=0;x<16;x++) {
+        BOOL outline = ((x==left || x==right) && y>top && y<bottom) ||
+                       ((y==top || y==bottom) && x>left && x<right);
+        BOOL mark = row->kind==2 ? (y==14 && x>=5 && x<=10) :
+                                   (y==12 && (x==7 || x==8));
+        pixels[16*y+x] = (outline || mark) ? ink : 0;
+    }
+    return image;
+}
+static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
+    (void)data;
+    if (taskbar_created && msg == taskbar_created) {
+        added=Shell_NotifyIconW(NIM_ADD,&icon);
+        if (!added) ShowWindow(w,SW_RESTORE);
+    } else if (msg == EXIA_TRAY_MSG) {
+        if (lp == WM_LBUTTONUP || lp == NIN_SELECT || lp == NIN_KEYSELECT || lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+            POINT p;
+            NOTIFYICONIDENTIFIER item = {0};
+            item.cbSize = sizeof(item);
+            item.hWnd = w;
+            item.uID = icon.uID;
+            RECT bounds;
+            if (lp == NIN_KEYSELECT && SUCCEEDED(Shell_NotifyIconGetRect(&item, &bounds))) {
+                p.x = (bounds.left + bounds.right) / 2;
+                p.y = bounds.top;
+            } else {
+                GetCursorPos(&p);
+            }
+            HMENU menu=CreatePopupMenu();
+            if (!menu) return 0;
+            if (!device_count) AppendMenuW(menu,MF_STRING|MF_GRAYED,0,L"No connected devices");
+            HBITMAP symbols[ARRAYSIZE(devices)] = {0};
+            int count = device_count;
+            for (int i=0;i<count;i++) {
+                AppendMenuW(menu,MF_STRING|MF_GRAYED,10+i,devices[i].text);
+                symbols[i]=device_symbol(&devices[i]);
+                if (symbols[i]) {
+                    MENUITEMINFOW info = {0};
+                    info.cbSize=sizeof(info);
+                    info.fMask=MIIM_BITMAP;
+                    info.hbmpItem=symbols[i];
+                    SetMenuItemInfoW(menu,10+i,FALSE,&info);
+                }
+            }
+            AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+            AppendMenuW(menu,MF_STRING,1,L"Open Exia Connect");
+            AppendMenuW(menu,MF_STRING | (busy ? MF_GRAYED : 0),2,L"Quit Exia Connect");
+            SetForegroundWindow(w);
+            int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,w,NULL);
+            DestroyMenu(menu);
+            for (int i=0;i<count;i++) if (symbols[i]) DeleteObject(symbols[i]);
+            PostMessageW(w,WM_NULL,0,0);
+            if (cmd==1) { ShowWindow(w,SW_RESTORE); SetForegroundWindow(w); }
+            if (cmd==2 && !busy) {exiting=TRUE;PostMessageW(w,WM_CLOSE,0,0);}
+        }
+        return 0;
+    } else if (msg==WM_NCDESTROY) {
+        if(added) Shell_NotifyIconW(NIM_DELETE,&icon);
+        added=FALSE;
+        RemoveWindowSubclass(w,tray_proc,id);
+    }
+    return DefSubclassProc(w,msg,wp,lp);
+}
+
+int connect_tray_start(void *handle) {
+    HWND w=(HWND)handle;
+    if (!w || !SetWindowSubclass(w,tray_proc,1,0))return 0;
+    taskbar_created=RegisterWindowMessageW(L"TaskbarCreated");
+    icon.cbSize=sizeof(icon);
+    icon.hWnd=w;
+    icon.uID=1;
+    icon.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
+    icon.uCallbackMessage=EXIA_TRAY_MSG;
+    icon.hIcon=LoadIconW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(101));
+    lstrcpynW(icon.szTip,L"Exia Connect",ARRAYSIZE(icon.szTip));
+    added=icon.hIcon && Shell_NotifyIconW(NIM_ADD,&icon);
+    if(!added) RemoveWindowSubclass(w,tray_proc,1);
+    return added;
+}
+int connect_tray_hide(void) {
+    if(!added || exiting) return 0;
+    ShowWindow(icon.hWnd,SW_HIDE);
+    return 1;
+}
+void connect_tray_reveal(void) {
+    if(added && !exiting) PostMessageW(icon.hWnd, EXIA_TRAY_MSG, icon.uID, NIN_KEYSELECT);
+}
+void connect_tray_busy(int value) {busy=value!=0;}
+
+// Use the per-user Start Menu. No elevated installer, registry hooks or scheduled tasks.
+int connect_start_link(const wchar_t* exe) {
+    PWSTR folder=NULL;
+    IShellLinkW *link=NULL;
+    IPersistFile *file=NULL;
+    HRESULT init=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
+    if (FAILED(init) && init!=RPC_E_CHANGED_MODE) return 0;
+    HRESULT hr=SHGetKnownFolderPath(&FOLDERID_Programs,KF_FLAG_CREATE,NULL,&folder);
+    if(SUCCEEDED(hr))hr=CoCreateInstance(&CLSID_ShellLink,NULL,CLSCTX_INPROC_SERVER,&IID_IShellLinkW,(void**)&link);
+    if(SUCCEEDED(hr))hr=IShellLinkW_SetPath(link,exe);
+    if(SUCCEEDED(hr))hr=IShellLinkW_QueryInterface(link,&IID_IPersistFile,(void**)&file);
+    if(SUCCEEDED(hr)){
+        WCHAR path[MAX_PATH];
+        if (lstrlenW(folder)+20>=MAX_PATH)hr=E_FAIL;
+        else {
+            lstrcpyW(path,folder);
+            lstrcatW(path,L"\\Exia Connect.lnk");
+            hr=IPersistFile_Save(file,path,TRUE);
+        }
+    }
+    if(file)IPersistFile_Release(file);
+    if(link)IShellLinkW_Release(link);
+    if(folder)CoTaskMemFree(folder);
+    if(SUCCEEDED(init))CoUninitialize();
+    return SUCCEEDED(hr);
+}

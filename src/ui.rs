@@ -1,0 +1,837 @@
+use crate::{
+    account::Challenge,
+    device::Device,
+    release::{Release, Transfer},
+    service::{self, Action, Config, Event, Row},
+};
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        Disableable, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        input::{Input, InputState},
+        switch::Switch,
+    },
+    prelude::*,
+    *,
+};
+use isideload::auth::apple_account::{TwoFactorCallbackParams, TwoFactorCallbackResponse as Reply};
+use std::{
+    cmp::Ordering,
+    sync::Arc,
+    time::{Instant, SystemTime},
+};
+use zeroize::Zeroizing;
+
+const MINT: u32 = 0x1fd1a5;
+const MUTED: u32 = 0xa5a5a5;
+const LINE: u32 = 0x292929;
+const PANEL: u32 = 0x0e0e0e;
+
+pub struct View {
+    send: async_channel::Sender<Action>,
+    _listener: Task<()>,
+    icon: Arc<Image>,
+    rows: Vec<Row>,
+    // Only keep disconnected devices in memory for the current session.
+    disconnected: Vec<Row>,
+    needs_attention: Option<String>,
+    pending: Option<(Device, Release)>,
+    options: bool,
+    details: bool,
+    releases: Config,
+    last_check: Option<Instant>,
+    offline: bool,
+    account: bool,
+    teams: Vec<String>,
+    team: usize,
+    email: Entity<InputState>,
+    password: Entity<InputState>,
+    code: Entity<InputState>,
+    challenge: Option<(TwoFactorCallbackParams, Challenge)>,
+    working: bool,
+    progress: Option<(String, String, Option<Transfer>)>,
+    error: Option<String>,
+    warning: Option<String>,
+    message: Option<String>,
+    auto: bool,
+}
+
+fn column() -> Div {
+    div().flex().flex_col()
+}
+fn row() -> Div {
+    div().flex().items_center()
+}
+fn caption(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(14.))
+        .line_height(px(20.))
+        .text_color(rgb(MUTED))
+        .child(text.into())
+}
+fn mono(text: impl Into<SharedString>) -> Div {
+    div()
+        .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+        .text_size(px(12.))
+        .text_color(rgb(MUTED))
+        .child(text.into())
+}
+fn title(text: &'static str) -> impl IntoElement {
+    div()
+        .id(text)
+        .role(Role::Heading)
+        .text_size(px(28.))
+        .line_height(px(40.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text)
+}
+fn primary(id: &'static str, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .label(label)
+        .primary()
+        .rounded(px(25.))
+        .large()
+        .w_full()
+        .h(px(48.))
+        .tab_stop(true)
+}
+fn secondary(id: &'static str, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .label(label)
+        .ghost()
+        .rounded(px(18.))
+        .tab_stop(true)
+}
+fn field(
+    window: &mut Window,
+    cx: &mut Context<View>,
+    hint: &'static str,
+    secure: bool,
+) -> Entity<InputState> {
+    cx.new(|cx| InputState::new(window, cx).placeholder(hint).masked(secure))
+}
+
+impl View {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let auto = service::auto_preference();
+        let (send, events) = service::start(auto);
+        let tray = crate::tray::start(window);
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            if tray && crate::tray::hide() {
+                return false;
+            }
+            weak.upgrade()
+                .is_none_or(|view| view.read(cx).progress.is_none())
+        });
+        let listener = cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                if this
+                    .update(cx, |v, cx| {
+                        v.receive(event);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Self {
+            send,
+            _listener: listener,
+            icon: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!(concat!(env!("OUT_DIR"), "/mark.png")).to_vec(),
+            )),
+            rows: vec![],
+            disconnected: vec![],
+            needs_attention: None,
+            pending: None,
+            options: false,
+            details: false,
+            releases: Config::default(),
+            last_check: None,
+            offline: false,
+            account: false,
+            teams: vec![],
+            team: 0,
+            email: field(window, cx, "Apple Account email", false),
+            password: field(window, cx, "Password", true),
+            code: field(window, cx, "Verification code", true),
+            challenge: None,
+            working: false,
+            progress: None,
+            error: None,
+            warning: None,
+            message: None,
+            auto,
+        }
+    }
+    fn receive(&mut self, event: Event) {
+        match event {
+            Event::Devices(rows, warning) => {
+                self.warning = warning;
+                self.disconnected.append(&mut self.rows);
+                self.disconnected
+                    .retain(|old| !rows.iter().any(|r| r.device.id() == old.device.id()));
+                self.rows = rows;
+            }
+            Event::Releases(releases, ok) => {
+                self.offline = !ok;
+                self.releases = releases;
+                if ok {
+                    self.last_check = Some(Instant::now());
+                }
+            }
+            Event::Signing(teams, index) => {
+                self.disconnected.clear();
+                self.rows.clear();
+                self.needs_attention = None;
+                self.account = false;
+                let teams_len = teams.len();
+                self.teams = teams;
+                self.team = index;
+                self.options = teams_len > 1;
+                self.pending = None;
+            }
+            Event::Challenge(options, reply) => self.challenge = Some((options, reply)),
+            Event::Progress(id, text, n) => {
+                if self.needs_attention.as_ref() == Some(&id) {
+                    self.needs_attention = None;
+                }
+                crate::tray::busy(true);
+                self.working = true;
+                self.progress = Some((id, text, n));
+            }
+            Event::Message(m) => self.message = Some(m),
+            Event::Failed(e) => {
+                if let Some((id, _, _)) = &self.progress {
+                    self.needs_attention = Some(id.clone());
+                }
+                self.error = Some(e);
+            }
+            Event::Done => {
+                crate::tray::busy(false);
+                self.working = false;
+                self.progress = None;
+                self.challenge = None;
+            }
+        }
+        self.refresh_tray();
+    }
+    fn submit(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        self.message = None;
+        self.error = None;
+        if self.send.try_send(action).is_ok() {
+            self.working = true;
+        } else {
+            self.error = Some("Device support stopped. Reopen Connect.".into());
+        }
+        cx.notify();
+    }
+    fn install(&mut self, d: Device, r: Release, w: &mut Window, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        self.error = None;
+        self.message = None;
+        if self.teams.is_empty() {
+            self.pending = Some((d, r));
+            self.options = false;
+            self.account = true;
+            self.details = false;
+            self.refresh_tray();
+            self.email.update(cx, |s, cx| s.focus(w, cx));
+            cx.notify();
+        } else {
+            self.submit(Action::Install(d, r), cx);
+        }
+    }
+    fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.challenge.is_some() {
+            let code = self.code.read(cx).value().trim().to_owned();
+            if code.len() != 6 || !code.bytes().all(|v| v.is_ascii_digit()) {
+                self.error = Some("Enter the six digits Apple sent you.".into());
+                cx.notify();
+                return;
+            }
+            self.code = field(window, cx, "Verification code", true);
+            self.answer(Reply::SubmitCode(code), cx);
+        } else {
+            let email = self.email.read(cx).value().trim().to_owned();
+            let password = Zeroizing::new(self.password.read(cx).value().to_string());
+            if email.is_empty() || password.is_empty() {
+                self.error = Some("Enter your email and password.".into());
+                cx.notify();
+                return;
+            }
+            self.password = field(window, cx, "Password", true);
+            self.submit(Action::Login(email, password, self.pending.clone()), cx);
+        }
+    }
+    fn answer(&mut self, reply: Reply, cx: &mut Context<Self>) {
+        if let Some((_, tx)) = self.challenge.take() {
+            let _ = tx.send(reply);
+        }
+        self.error = None;
+        cx.notify();
+    }
+    fn account_panel(&self, cx: &mut Context<Self>) -> Div {
+        let verifying = self.challenge.is_some();
+        let mut view = column().gap_4().child(title(if verifying {
+            "Verify your account"
+        } else {
+            "Apple Account"
+        }));
+        if let Some((p, _)) = &self.challenge {
+            view = view
+                .when(p.last_error.is_some(), |s| {
+                    s.child(caption("Incorrect code. Try again."))
+                })
+                .child(
+                    Input::new(&self.code)
+                        .large()
+                        .aria_label("Verification code"),
+                );
+            if p.unknown {
+                view = view.child(
+                    secondary("trusted", "Send to a trusted device")
+                        .on_click(cx.listener(|v, _, _, cx| v.answer(Reply::SendToDevices, cx))),
+                );
+            }
+            for (i, number) in p.numbers.iter().enumerate() {
+                let id = number.id;
+                view = view.child(
+                    Button::new(("sms", i))
+                        .ghost()
+                        .label(format!(
+                            "Text my number ending in {}",
+                            number.last_two_digits
+                        ))
+                        .on_click(cx.listener(move |v, _, _, cx| v.answer(Reply::SendSms(id), cx))),
+                );
+            }
+        } else {
+            view = view
+                .child(
+                    Input::new(&self.email)
+                        .large()
+                        .aria_label("Apple Account email")
+                        .disabled(self.working),
+                )
+                .child(
+                    Input::new(&self.password)
+                        .large()
+                        .aria_label("Password")
+                        .disabled(self.working),
+                )
+                .child(
+                    secondary("details", "Signing details")
+                        .small()
+                        .icon(IconName::Info)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.details = !v.details;
+                            cx.notify();
+                        })),
+                );
+            if self.details {
+                view=view.child(caption("Connect uses isideload and ani.iloader.app for authentication metadata. It registers your device and App IDs with Apple and may request a development certificate. It saves signing material in the system credential store and doesn’t save your password. Renewal needs an active session and a reachable device."));
+            }
+        }
+        view.child(
+            primary(
+                "sign-in",
+                if verifying {
+                    "Verify"
+                } else if self.working {
+                    "Signing in…"
+                } else if self.pending.is_some() {
+                    "Sign in and install"
+                } else {
+                    "Sign in"
+                },
+            )
+            .disabled(self.working && !verifying)
+            .on_click(cx.listener(|v, _, w, cx| v.sign_in(w, cx))),
+        )
+        .child(
+            secondary("back", "Cancel")
+                .disabled(self.working && !verifying)
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.password = field(window, cx, "Password", true);
+                    v.code = field(window, cx, "Verification code", true);
+                    v.answer(Reply::Abort, cx);
+                    v.account = false;
+                    v.pending = None;
+                    v.refresh_tray();
+                    v.error = None;
+                })),
+        )
+    }
+    fn row_status(&self, entry: &Row) -> (&'static str, bool, bool, bool, Option<u64>) {
+        let d = &entry.device;
+        let current = entry.installed.as_ref();
+        let available = self.releases.for_device(d);
+        let mut blocked = self.working || available.is_none();
+        let mut label = if available.is_none() {
+            "Unavailable"
+        } else {
+            "Install Exia"
+        };
+        let mut upgrade = false;
+        let mut latest = false;
+        let days = entry.expires.map(|t| {
+            t.duration_since(SystemTime::now())
+                .unwrap_or_default()
+                .as_secs()
+                .div_ceil(86400)
+        });
+        if let Some(release) = available {
+            if entry.blocked {
+                blocked = true;
+                label = if d.tv { "Reconnect" } else { "Unlock device" };
+            } else if !release.supports(&d.os) {
+                blocked = true;
+                label = "OS update required";
+            } else if let Some((v, b)) = current {
+                match release.compare(v, b) {
+                    Ok(Ordering::Less) => {
+                        label = "Newer build";
+                        blocked = true;
+                    }
+                    Ok(Ordering::Greater) => {
+                        label = "Update";
+                        upgrade = true;
+                    }
+                    Ok(Ordering::Equal) => {
+                        if days.is_none() || days.is_some_and(|n| n <= 3) || !self.auto {
+                            label = "Renew";
+                            upgrade = days == Some(0);
+                        } else {
+                            latest = true;
+                        }
+                    }
+                    Err(_) => {
+                        blocked = true;
+                        label = "Check version";
+                    }
+                }
+            }
+        }
+        (label, blocked, upgrade, latest, days)
+    }
+    fn refresh_tray(&self) {
+        crate::tray::clear();
+        for entry in &self.rows {
+            let d = &entry.device;
+            let (label, _, upgrade, latest, days) = self.row_status(entry);
+            let pending = self.pending.as_ref().is_some_and(|(p, _)| p.id() == d.id());
+            let mut state = if pending {
+                if self.challenge.is_some() {
+                    "Verify account"
+                } else {
+                    "Sign in to install"
+                }
+            } else if self.needs_attention.as_deref() == Some(d.id()) {
+                "Needs attention"
+            } else if latest || (label == "Renew" && days.is_some_and(|n| n > 3)) {
+                "Up to date"
+            } else if label == "Install Exia" {
+                "Ready to install"
+            } else if label == "Update" {
+                "Update available"
+            } else if label == "Renew" && days.is_none() {
+                "Renew to verify expiry"
+            } else if label == "Renew" {
+                "Renewal due"
+            } else {
+                label
+            }
+            .to_string();
+            if let Some((_, text, transfer)) =
+                self.progress.as_ref().filter(|(id, _, _)| id == d.id())
+            {
+                state = if let Some(t) = transfer {
+                    format!("{text} · {}%", t.percent())
+                } else {
+                    text.clone()
+                };
+            } else if let Some(n) = days {
+                state += &format!(" · {}", remaining(n));
+            }
+            crate::tray::device(d, &state, upgrade);
+        }
+        for entry in &self.disconnected {
+            let state = match self.row_status(entry).4 {
+                Some(n) => format!("Disconnected · {}", remaining(n)),
+                None => "Disconnected".to_owned(),
+            };
+            crate::tray::device(&entry.device, &state, false);
+        }
+    }
+    fn device_row(&self, i: usize, entry: &Row, cx: &mut Context<Self>) -> Div {
+        let (label, blocked, upgrade, latest, days) = self.row_status(entry);
+        let d = &entry.device;
+        let current = entry.installed.as_ref();
+        let available = self.releases.for_device(d);
+        let mut metadata = current.map(|(v, _)| v.to_owned());
+        if let Some(n) = days
+            && let Some(m) = metadata.as_mut()
+        {
+            m.push_str(" · ");
+            m.push_str(&remaining(n));
+        }
+        let active = self.progress.as_ref().filter(|(id, _, _)| id == d.id());
+        if let Some((_, text, _)) = active {
+            metadata = Some(text.clone());
+        }
+        let symbol = if d.tv {
+            IconName::Tv
+        } else if d.ipad {
+            IconName::Tablet
+        } else {
+            IconName::Smartphone
+        };
+        let mut line = base_row(symbol, d.name.clone(), metadata);
+        if let Some((_, _, t)) = active {
+            if let Some(t) = t {
+                line = line.child(mono(format!("{}%", t.percent())).text_color(rgb(0xffffff)));
+            }
+        } else if latest {
+            line = line
+                .child(
+                    Icon::new(IconName::Check)
+                        .with_size(px(17.))
+                        .text_color(rgb(MINT)),
+                )
+                .child(div().text_size(px(14.)).child("Up to date"));
+        } else {
+            let mut button = Button::new(("install", i))
+                .label(label)
+                .rounded(px(20.))
+                .small()
+                .px_4()
+                .h(px(36.))
+                .tab_stop(true)
+                .accessibility_label(format!("{label} on {}", d.name))
+                .disabled(blocked);
+            if upgrade {
+                button = button.warning();
+            } else {
+                button = button.primary()
+            }
+            if let Some(release) = available {
+                let dest = d.clone();
+                button = button.tooltip(format!("{label} · Exia {}", release.label()));
+                let r = release.clone();
+                button = button.on_click(
+                    cx.listener(move |v, _, w, cx| v.install(dest.clone(), r.clone(), w, cx)),
+                );
+            }
+            line = line.child(button);
+        }
+        let mut group = column().child(line);
+        if let Some((_, _, Some(t))) = active {
+            group = group.child(meter(*t));
+        }
+        group
+    }
+    fn device_panel(&self, cx: &mut Context<Self>) -> Div {
+        let mut group = column()
+            .rounded(px(23.))
+            .bg(rgb(PANEL))
+            .border_1()
+            .border_color(rgb(LINE))
+            .px_5()
+            .py_1();
+        if self.rows.is_empty() {
+            let label = if self.last_check.is_none() && !self.offline {
+                "Looking for devices…"
+            } else {
+                "Connect your device"
+            };
+            group = group.child(
+                base_row(IconName::Smartphone, label.into(), None).child(
+                    secondary("connect", "How to connect")
+                        .small()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.options = true;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        for (i, item) in self.rows.iter().enumerate() {
+            if i > 0 {
+                group = group.child(rule());
+            }
+            group = group.child(self.device_row(i, item, cx));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let active = self.progress.as_ref().filter(|(id, _, _)| id == "mac");
+            let mut line = base_row(IconName::Monitor, "Exia for Mac".into(), None);
+            if let Some((_, _, Some(t))) = active {
+                line = line.child(mono(format!("{}%", t.percent())));
+                group = group.child(rule()).child(line).child(meter(*t));
+            } else {
+                let mut button = Button::new("mac")
+                    .rounded(px(20.))
+                    .small()
+                    .h(px(36.))
+                    .px_4()
+                    .tab_stop(true)
+                    .label(if self.releases.mac.is_some() {
+                        "Download"
+                    } else {
+                        "Unavailable"
+                    })
+                    .accessibility_label("Download Exia for Mac")
+                    .disabled(self.working || self.releases.mac.is_none());
+                if let Some(r) = self.releases.mac.clone() {
+                    button =
+                        button.on_click(cx.listener(move |v, _, _, cx| {
+                            v.submit(Action::DownloadMac(r.clone()), cx)
+                        }));
+                }
+                group = group.child(rule()).child(line.child(button));
+            }
+        }
+        #[cfg(windows)]
+        {
+            group = group.child(rule()).child(
+                base_row(IconName::Monitor, "Exia for Windows".into(), None)
+                    .child(caption("Coming soon")),
+            );
+        }
+        let status = if self.offline {
+            "Retry update check".to_owned()
+        } else if self.last_check.is_none() || (self.working && self.progress.is_none()) {
+            "Checking…".to_owned()
+        } else {
+            match self.last_check.unwrap().elapsed().as_secs() / 60 {
+                0 => "Last checked just now".to_owned(),
+                n @ 1..60 => format!("Last checked {n} min ago"),
+                n => format!("Last checked {} h ago", n / 60),
+            }
+        };
+        let mut foot = row().justify_between().px_1().child(
+            secondary("check", status)
+                .small()
+                .icon(IconName::RefreshCw)
+                .accessibility_label("Check for updates")
+                .disabled(self.working)
+                .on_click(cx.listener(|v, _, _, cx| v.submit(Action::Check, cx))),
+        );
+        foot = foot.child(
+            row()
+                .gap_2()
+                .child(div().text_size(px(14.)).child("Auto-renew"))
+                .child(
+                    Switch::new("auto")
+                        .accessibility_label("Automatic renewal")
+                        .color(rgb(MINT))
+                        .checked(self.auto)
+                        .tooltip("Renew while signed in with your device connected")
+                        .disabled(self.working)
+                        .on_click(cx.listener(|v, on: &bool, _, cx| {
+                            v.auto = *on;
+                            v.submit(Action::Auto(*on), cx);
+                        })),
+                ),
+        );
+        let mut panel = column().gap_4().child(group).child(foot);
+        if let Some((version, url)) = &self.releases.desktop {
+            let url = url.clone();
+            panel = panel.child(
+                Button::new("desktop-update")
+                    .label(format!("Update Connect to {version}"))
+                    .warning()
+                    .rounded(px(20.))
+                    .disabled(self.working)
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+        if let Some(warning) = &self.warning {
+            panel = panel.child(caption(warning.clone()));
+        }
+        panel
+    }
+    fn options(&self, cx: &mut Context<Self>) -> Div {
+        let mut page = column().gap_3();
+        if self.teams.is_empty() {
+            page = page.child(primary("account", "Apple Account").on_click(cx.listener(
+                |v, _, w, cx| {
+                    v.pending = None;
+                    v.account = true;
+                    v.options = false;
+                    v.email.update(cx, |s, cx| s.focus(w, cx));
+                    cx.notify();
+                },
+            )));
+        } else {
+            if self.teams.len() > 1 {
+                page = page.child(caption("Select the team to sign with."));
+            }
+            for (i, t) in self.teams.iter().enumerate() {
+                page = page.child(
+                    Button::new(("team", i))
+                        .label(t.clone())
+                        .when(i == self.team, |b| b.icon(IconName::Check))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.options = false;
+                            v.submit(Action::Team(i), cx);
+                        })),
+                );
+            }
+            page = page.child(
+                secondary("out", "Sign out").on_click(cx.listener(|v, _, _, cx| {
+                    v.options = false;
+                    v.submit(Action::SignOut, cx);
+                })),
+            );
+        }
+        page=page.child(caption(if cfg!(windows){"Open Apple Devices, connect over USB, unlock your iPhone or iPad and tap Trust."}else{"Connect your iPhone or iPad over USB, unlock it and tap Trust. For Apple TV, pair in Xcode over the same network."}))
+            .child(caption("Open Exia on the device. Enable Developer Mode and trust the signing account if prompted."))
+            .child(caption("Connect checks for updates every 6 hours. Auto-renew runs with 3 days left while Connect is open, signed in and connected."))
+            .child(secondary("back","Done").on_click(cx.listener(|v,_,_,cx|{v.options=false;cx.notify();})));
+        page.child(
+            secondary("quit", "Quit Exia Connect")
+                .disabled(self.working)
+                .on_click(|_, _, cx| cx.quit()),
+        )
+    }
+}
+
+fn remaining(days: u64) -> String {
+    match days {
+        0 => "Expired".into(),
+        1 => "1 day left".into(),
+        _ => format!("{days} days left"),
+    }
+}
+fn rule() -> Div {
+    div().h(px(1.)).bg(rgb(LINE)).w_full()
+}
+fn base_row(icon: IconName, name: String, sub: Option<String>) -> Div {
+    row()
+        .h(px(68.))
+        .gap_3()
+        .child(Icon::new(icon).with_size(px(22.)))
+        .child(
+            column()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .when_some(sub, |c, t| c.child(mono(t))),
+        )
+}
+fn meter(t: Transfer) -> Div {
+    let mut stats = row().justify_between().child(mono(format!(
+        "{:.1} MB / {:.1} MB",
+        t.received as f64 / 1e6,
+        t.total as f64 / 1e6
+    )));
+    if t.bytes_sec > 0. {
+        stats = stats.child(mono(format!("{:.1} MB/s", t.bytes_sec / 1e6)));
+    }
+    column()
+        .gap_2()
+        .pb_4()
+        .child(
+            div().h(px(6.)).rounded_full().bg(rgb(LINE)).child(
+                div()
+                    .h_full()
+                    .w(relative(t.received as f32 / t.total as f32))
+                    .rounded_full()
+                    .bg(rgb(MINT)),
+            ),
+        )
+        .child(stats)
+}
+impl Render for View {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut header = row()
+            .gap_4()
+            .px_2()
+            .child(
+                div()
+                    .size(px(62.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .overflow_hidden()
+                    .child(img(self.icon.clone()).size_full()),
+            )
+            .child(div().flex_1().child(title("Exia Connect")));
+        if !self.account {
+            header = header.child(
+                secondary("collapse", "")
+                    .small()
+                    .icon(IconName::ChevronDown)
+                    .accessibility_label("Collapse to tray")
+                    .tooltip("Collapse to tray")
+                    .on_click(|_, window, _| {
+                        if !crate::tray::collapse() {
+                            window.minimize_window();
+                        }
+                    }),
+            );
+            header = header.child(
+                Button::new("options")
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label("Options")
+                    .rounded(px(20.))
+                    .tab_stop(true)
+                    .disabled(self.working)
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.options = !v.options;
+                        v.message = None;
+                        v.error = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut body = column()
+            .w_full()
+            .max_w(px(660.))
+            .p_6()
+            .gap_6()
+            .child(header);
+        body = body.child(if self.account {
+            self.account_panel(cx)
+        } else if self.options {
+            self.options(cx)
+        } else {
+            self.device_panel(cx)
+        });
+        if let Some(e) = &self.error {
+            body = body.child(caption(e.clone()).text_color(rgb(0xffac92)));
+        }
+        if let Some(m) = &self.message {
+            body = body.child(caption(m.clone()).text_color(rgb(MINT)));
+        }
+        div()
+            .id("window")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(0x000000))
+            .text_color(rgb(0xffffff))
+            .text_size(px(16.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(body.flex_none())
+    }
+}
