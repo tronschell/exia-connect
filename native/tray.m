@@ -1,25 +1,23 @@
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include <errno.h>
+#include <malloc/malloc.h>
 #include <signal.h>
 #include <unistd.h>
+
+// Rust opens the window on request. The status item lives without a window, so
+// Connect drops the window and its graphics memory while it waits in the menu bar.
+extern void connect_tray_request(int kind);
 
 // AppKit receives only display names and status text on the GPUI main thread.
 @interface ExiaStatus : NSObject <NSMenuDelegate>
 @property(strong) NSStatusItem *item;
-@property(weak) NSWindow *window;
 @property BOOL busy;
 @property(strong) NSMutableArray<NSMenuItem *> *devices;
 @end
 static ExiaStatus *status;
 @implementation ExiaStatus
-- (void)show {
-    if (!self.window) return;
-    [NSApp unhide:nil];
-    [NSApp activateIgnoringOtherApps:YES];
-    [self.window deminiaturize:nil];
-    [self.window makeKeyAndOrderFront:nil];
-}
-- (void)open:(id)sender { [self show]; }
+- (void)open:(id)sender { connect_tray_request(1); }
 - (void)quit:(id)sender {
     if (!self.busy) [NSApp terminate:nil];
 }
@@ -61,11 +59,8 @@ void connect_tray_row(int kind,const char *label,const char *state,int yellow) {
     [status.devices addObject:item];
 }
 
-int connect_tray_start(void *view) {
-    NSWindow *window = [(__bridge NSView *)view window];
-    if (!window) return 0;
+int connect_tray_start(void) {
     status = [ExiaStatus new];
-    status.window = window;
     status.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     NSStatusBarButton *button = status.item.button;
     if (!button) return 0;
@@ -85,11 +80,7 @@ int connect_tray_start(void *view) {
     if (!NSApp.mainMenu) NSApp.mainMenu = main;
     return 1;
 }
-int connect_tray_hide(void) {
-    if (!status.window || !status.item.button) return 0;
-    [status.window orderOut:nil];
-    return 1;
-}
+void connect_tray_stop(void) {}
 void connect_tray_reveal(void) {
     // Defer the AppKit menu tracking loop until GPUI finishes its click handler.
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -102,8 +93,25 @@ void connect_tray_reveal(void) {
     });
 }
 void connect_tray_busy(int busy) { status.busy = busy != 0; }
-void connect_tray_show(void) { [status show]; }
-int connect_tray_visible(void) { return status.window && status.window.visible && !status.window.miniaturized; }
+void connect_window_front(void *view) {
+    NSWindow *window = [(__bridge NSView *)view window];
+    if (!window) return;
+    [NSApp unhide:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    [window deminiaturize:nil];
+    [window makeKeyAndOrderFront:nil];
+}
+// Connect draws a still list, so two drawables keep up and save a full-size buffer.
+void connect_window_lean(void *view) {
+    CALayer *layer = [(__bridge NSView *)view layer];
+    if ([layer isKindOfClass:CAMetalLayer.class]) ((CAMetalLayer *)layer).maximumDrawableCount = 2;
+}
+int connect_window_visible(void *view) {
+    NSWindow *window = [(__bridge NSView *)view window];
+    return window && window.visible && !window.miniaturized;
+}
+// Hand pages the allocator kept after the window closed back to macOS.
+void connect_release_memory(void) { malloc_zone_pressure_relief(NULL, 0); }
 int connect_wait_exit(int pid, int ms) {
     for (int waited = 0; waited <= ms; waited += 100) {
         if (kill(pid, 0) != 0 && errno == ESRCH) return 1;

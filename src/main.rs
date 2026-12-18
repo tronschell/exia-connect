@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod account;
+mod assets;
 mod device;
 mod friendly;
 mod install_lock;
@@ -9,6 +10,10 @@ mod release;
 mod service;
 mod setup;
 mod tray;
+#[cfg(not(target_os = "macos"))]
+mod tv;
+#[cfg(target_os = "macos")]
+#[path = "tv_mac.rs"]
 mod tv;
 mod ui;
 mod update;
@@ -35,11 +40,23 @@ fn main() -> Result<()> {
     if !setup {
         isideload::init().map_err(|_| anyhow::anyhow!("Could not initialize device support."))?;
     }
+    // Setup quits with its window. Connect itself keeps running in the menu bar or tray.
     let application = gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .with_quit_mode(QuitMode::LastWindowClosed);
+        .with_assets(assets::Assets)
+        .with_quit_mode(if setup {
+            QuitMode::LastWindowClosed
+        } else {
+            QuitMode::Explicit
+        });
+    // A hidden Windows launch starts without the GPU. Opening the window attaches it.
+    #[cfg(windows)]
+    let application = if hidden {
+        application.with_windowing(gpui_kit::WindowingRequest::Headless)
+    } else {
+        application
+    };
     #[cfg(target_os = "macos")]
-    application.on_reopen(tray::reopen);
+    application.on_reopen(ui::show);
     application.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
@@ -85,31 +102,7 @@ fn main() -> Result<()> {
             }
             return;
         }
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(524.), px(494.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(470.), px(330.))),
-            app_id: Some("com.projectexia.connect".into()),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Exia Connect".into()),
-                ..Default::default()
-            }),
-            show: !hidden,
-            focus: !hidden,
-            ..Default::default()
-        };
-        let result = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| ui::View::new(window, cx))
-        });
-        if let Err(e) = result {
-            eprintln!("Unable to open Exia Connect. {e}");
-            cx.quit();
-        } else if !hidden {
-            cx.activate(true);
-        }
+        ui::launch(hidden, cx);
     });
     Ok(())
 }

@@ -27,6 +27,7 @@ fn main() {
                 .flag("-fobjc-arc")
                 .compile("connect_tray");
             println!("cargo:rustc-link-lib=framework=AppKit");
+            println!("cargo:rustc-link-lib=framework=QuartzCore");
             println!("cargo:rerun-if-env-changed=CONNECT_ICONSET");
             if let Some(folder) = env::var_os("CONNECT_ICONSET") {
                 let folder = PathBuf::from(folder);
@@ -69,9 +70,10 @@ fn windows_icon(mark: &usvg::Tree, out: &std::path::Path) {
     ico.extend(data);
     let icon = out.join("connect.ico");
     fs::write(&icon, ico).unwrap();
+    // Resource 1: GPUI gives its windows icon 1, so the title bar and taskbar show the mark too.
     let rc = out.join("connect.rc");
     let path = icon.to_string_lossy().replace('\\', "/");
-    fs::write(&rc, format!("101 ICON \"{path}\"\n")).unwrap();
+    fs::write(&rc, format!("1 ICON \"{path}\"\n")).unwrap();
     embed_resource::compile(rc, embed_resource::NONE)
         .manifest_optional()
         .expect("Embed the Connect icon");
