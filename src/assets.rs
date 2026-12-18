@@ -3,7 +3,10 @@ use std::borrow::Cow;
 
 gpui_kit::assets::icon_assets!(
     Extra,
-    [CloudOff, Lock, LogOut, Monitor, ShieldCheck, Smartphone, Tablet, Tv]
+    [
+        ArrowUpRight, Clock, CloudOff, Lock, LogOut, Monitor, Power, ShieldCheck, Smartphone,
+        Tablet, Tv, Users
+    ]
 );
 
 // The component icons plus the few Connect adds, instead of the whole icon catalog.

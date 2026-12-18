@@ -6,6 +6,7 @@ mod device;
 mod friendly;
 mod install_lock;
 mod installer;
+mod notice;
 mod release;
 mod service;
 mod setup;
