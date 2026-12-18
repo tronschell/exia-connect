@@ -28,7 +28,7 @@ pub fn requested() -> bool {
             .is_ok_and(|exe| exe.file_name().is_some_and(|n| n == "Install Exia Connect"))
     }
 }
-fn target() -> Result<PathBuf> {
+pub fn target() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     let path = std::env::home_dir()
         .context("Home directory unavailable.")?
@@ -41,11 +41,58 @@ fn target() -> Result<PathBuf> {
     .join("Exia Connect");
     Ok(path)
 }
-fn binary(path: &Path) -> PathBuf {
+pub fn binary(path: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     return path.join("Contents/MacOS/Exia Connect");
     #[cfg(windows)]
     return path.join("Exia Connect.exe");
+}
+
+fn receipt(location: &Path) -> Option<PathBuf> {
+    Some(location.parent()?.join(".exia-connect-installed"))
+}
+// Only the installed copy replaces itself. macOS can run it from a translocated
+// path, so compare contents with the receipt instead of comparing paths.
+pub fn running_managed() -> bool {
+    let Ok(location) = target() else {
+        return false;
+    };
+    let Some(recorded) = receipt(&location).and_then(|r| fs::read_to_string(r).ok()) else {
+        return false;
+    };
+    std::env::current_exe().is_ok_and(|exe| checksum(&exe).is_ok_and(|c| c == recorded))
+        && checksum(&binary(&location)).is_ok_and(|c| c == recorded)
+}
+
+pub struct UpdateRequest {
+    pid: u32,
+    hidden: bool,
+}
+pub fn update_request() -> Option<UpdateRequest> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let at = args.iter().position(|a| a == "--update")?;
+    Some(UpdateRequest {
+        pid: args.get(at + 1)?.parse().ok()?,
+        hidden: args.iter().any(|a| a == "--hidden"),
+    })
+}
+pub fn apply_update(request: &UpdateRequest) -> Result<()> {
+    ensure!(
+        crate::tray::wait_exit(request.pid, 60_000),
+        "Quit Exia Connect, then try again."
+    );
+    let mut tries = 0;
+    let dest = loop {
+        match install() {
+            Ok(dest) => break dest,
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    open(&dest, request.hidden)
 }
 
 fn checksum(path: &Path) -> Result<String> {
@@ -137,7 +184,7 @@ fn install() -> Result<PathBuf> {
     let fresh = staging.path().join(location.file_name().unwrap());
     stage(&fresh)?;
     let digest = checksum(&binary(&fresh)).context("Incomplete installer. Download it again.")?;
-    let receipt = parent.join(".exia-connect-installed");
+    let receipt = receipt(&location).context("Choose a valid user folder.")?;
     let previous = parent.join(".exia-connect-previous");
     // Prepare the receipt before moving anything. A full disk or an
     // unwritable directory must leave the current installation usable.
@@ -205,16 +252,30 @@ fn install() -> Result<PathBuf> {
     }
     Ok(location)
 }
-fn open(path: &Path) -> Result<()> {
+fn open(path: &Path, hidden: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
-    ensure!(
-        Command::new("/usr/bin/open").arg(path).status()?.success(),
-        "Open Exia Connect from Applications."
-    );
+    {
+        let mut command = Command::new("/usr/bin/open");
+        if hidden {
+            command.arg("-g").arg(path).args(["--args", "--hidden"]);
+        } else {
+            command.arg(path);
+        }
+        ensure!(
+            command.status()?.success(),
+            "Open Exia Connect from Applications."
+        );
+    }
     #[cfg(windows)]
-    Command::new(binary(path))
-        .spawn()
-        .context("Open Exia Connect from the Start menu.")?;
+    {
+        let mut command = Command::new(binary(path));
+        if hidden {
+            command.arg("--hidden");
+        }
+        command
+            .spawn()
+            .context("Open Exia Connect from the Start menu.")?;
+    }
     Ok(())
 }
 pub struct Setup {
@@ -224,7 +285,7 @@ pub struct Setup {
     done: bool,
 }
 impl Setup {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, error: Option<String>) -> Self {
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             weak.upgrade().is_none_or(|v| !v.read(cx).busy)
@@ -235,7 +296,7 @@ impl Setup {
                 include_bytes!(concat!(env!("OUT_DIR"), "/mark.png")).to_vec(),
             )),
             busy: false,
-            error: None,
+            error,
             done: false,
         }
     }
@@ -252,7 +313,7 @@ impl Setup {
                 .background_executor()
                 .spawn(async move {
                     let dest = if done { target() } else { install() }?;
-                    open(&dest)
+                    open(&dest, false)
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {

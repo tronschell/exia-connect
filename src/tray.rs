@@ -14,6 +14,8 @@ unsafe extern "C" {
     fn connect_tray_hide() -> i32;
     fn connect_tray_reveal();
     fn connect_tray_busy(busy: i32);
+    fn connect_tray_visible() -> i32;
+    fn connect_wait_exit(pid: u32, ms: u32) -> i32;
     #[cfg(target_os = "macos")]
     fn connect_tray_show();
 }
@@ -43,6 +45,12 @@ pub fn collapse() -> bool {
         connect_tray_reveal();
     }
     true
+}
+pub fn visible() -> bool {
+    unsafe { connect_tray_visible() != 0 }
+}
+pub fn wait_exit(pid: u32, ms: u32) -> bool {
+    unsafe { connect_wait_exit(pid, ms) != 0 }
 }
 pub fn busy(value: bool) {
     unsafe { connect_tray_busy(value as i32) }

@@ -165,3 +165,11 @@ int connect_start_link(const wchar_t* exe) {
     if(SUCCEEDED(init))CoUninitialize();
     return SUCCEEDED(hr);
 }
+int connect_tray_visible(void) { return added && IsWindowVisible(icon.hWnd) && !IsIconic(icon.hWnd); }
+int connect_wait_exit(unsigned long pid, unsigned long ms) {
+    HANDLE process=OpenProcess(SYNCHRONIZE,FALSE,(DWORD)pid);
+    if (!process) return GetLastError()==ERROR_INVALID_PARAMETER;
+    DWORD result=WaitForSingleObject(process,(DWORD)ms);
+    CloseHandle(process);
+    return result==WAIT_OBJECT_0;
+}
