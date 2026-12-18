@@ -3,6 +3,7 @@
 mod account;
 mod device;
 mod friendly;
+mod install_lock;
 mod installer;
 mod release;
 mod service;

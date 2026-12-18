@@ -126,12 +126,10 @@ fn install() -> Result<PathBuf> {
     let location = target()?;
     let parent = location.parent().context("Choose a valid user folder.")?;
     fs::create_dir_all(parent).context("Can’t write to your Applications folder.")?;
-    let lock = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(parent.join(".exia-connect-install.lock"))?;
-    lock.try_lock()
-        .context("Another installation is in progress.")?;
+    let _guard = crate::install_lock::acquire(
+        &parent.join(".exia-connect-install.lock"),
+        "Another installation is in progress.",
+    )?;
     let staging = tempfile::Builder::new()
         .prefix(".exia-")
         .tempdir_in(parent)
