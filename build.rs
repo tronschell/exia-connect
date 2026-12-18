@@ -74,7 +74,23 @@ fn windows_icon(mark: &usvg::Tree, out: &std::path::Path) {
     // Resource 1: GPUI gives its windows icon 1, so the title bar and taskbar show the mark too.
     let rc = out.join("connect.rc");
     let path = icon.to_string_lossy().replace('\\', "/");
-    fs::write(&rc, format!("1 ICON \"{path}\"\n")).unwrap();
+    // Windows names Connect's notifications and Task Manager entry by FileDescription.
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let numbers = version.replace('.', ",");
+    fs::write(
+        &rc,
+        format!(
+            "1 ICON \"{path}\"\n\
+             1 VERSIONINFO FILEVERSION {numbers},0 PRODUCTVERSION {numbers},0\n\
+             BEGIN BLOCK \"StringFileInfo\" BEGIN BLOCK \"040904B0\" BEGIN\n\
+             VALUE \"FileDescription\", \"Exia Connect\"\n\
+             VALUE \"ProductName\", \"Exia Connect\"\n\
+             VALUE \"FileVersion\", \"{version}\"\n\
+             VALUE \"ProductVersion\", \"{version}\"\n\
+             END END BLOCK \"VarFileInfo\" BEGIN VALUE \"Translation\", 0x409, 1200 END END\n"
+        ),
+    )
+    .unwrap();
     embed_resource::compile(rc, embed_resource::NONE)
         .manifest_optional()
         .expect("Embed the Connect icon");
