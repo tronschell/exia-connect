@@ -14,10 +14,10 @@ fn lock() -> Result<File> {
     let path = std::env::home_dir()
         .context("Missing home directory.")?
         .join(".exia-connect.lock");
-    let f = File::options().create(true).append(true).open(path)?;
-    f.try_lock()
-        .context("Another Exia install is running. Try again when it finishes.")?;
-    Ok(f)
+    crate::install_lock::acquire(
+        &path,
+        "Another Exia install is running. Try again when it finishes.",
+    )
 }
 
 pub async fn install(
