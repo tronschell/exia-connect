@@ -18,7 +18,7 @@ These are preview builds. The Mac installer (0.1.0) is signed and notarized. The
 
 Open the installer and click **Install**. Connect your iPhone or iPad by USB, tap **Trust**, then choose **Install Exia**. Windows needs Apple Devices. Apple TV requires pairing in Xcode on a Mac and an available tvOS release.
 
-The version under each button comes from the same release feed as the [website](https://projectexia.com/). Connect downloads the player separately and checks GitHub for stable utility updates. Signing requires an Apple Account and uses [isideload](https://github.com/nab138/isideload) with `ani.iloader.app` for authentication metadata. Auto-renewal requires an active session and a reachable device.
+The version under each button comes from the same release feed as the [website](https://projectexia.com/). Connect downloads the player separately and checks GitHub for stable utility updates. Signing requires an Apple Account and uses [isideload](https://github.com/nab138/isideload) with `ani.iloader.app` for authentication metadata. Connect saves your Apple Account email and password only in the macOS Keychain or Windows Credential Manager, never in a file and never on an Exia server, so renewals sign in again without asking. Sign out deletes them. Auto-renewal requires a reachable device.
 
 To build from source, install Rust and run `cargo run --locked`.
 
