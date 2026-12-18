@@ -9,7 +9,7 @@ use gpui_kit::{
     component::{
         Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         switch::Switch,
     },
     prelude::*,
@@ -57,6 +57,9 @@ pub struct View {
     warning: Option<String>,
     message: Option<String>,
     auto: bool,
+    ready: Option<crate::update::Staged>,
+    update_fallback: Option<(String, String)>,
+    _inputs: Vec<Subscription>,
 }
 
 fn column() -> Div {
@@ -120,6 +123,9 @@ impl View {
         let remembered = crate::account::saved_sign_in().map(|s| s.email);
         let (send, events) = service::start(auto);
         let tray = crate::tray::start(window);
+        if !tray {
+            window.activate_window();
+        }
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             if tray && crate::tray::hide() {
@@ -133,6 +139,7 @@ impl View {
                 if this
                     .update(cx, |v, cx| {
                         v.receive(event);
+                        v.apply_update(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -146,6 +153,29 @@ impl View {
                 .placeholder("Apple Account email")
                 .default_value(remembered.clone().unwrap_or_default())
         });
+        let password = field(window, cx, "Password", true);
+        let code = field(window, cx, "Verification code", true);
+        let inputs = vec![
+            cx.subscribe_in(&email, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    if v.password.read(cx).value().is_empty() {
+                        v.password.update(cx, |s, cx| s.focus(w, cx));
+                    } else {
+                        v.sign_in(w, cx);
+                    }
+                }
+            }),
+            cx.subscribe_in(&password, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    v.sign_in(w, cx);
+                }
+            }),
+            cx.subscribe_in(&code, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    v.sign_in(w, cx);
+                }
+            }),
+        ];
         let mut view = Self {
             send,
             _listener: listener,
@@ -168,8 +198,8 @@ impl View {
             teams: vec![],
             team: 0,
             email,
-            password: field(window, cx, "Password", true),
-            code: field(window, cx, "Verification code", true),
+            password,
+            code,
             challenge: None,
             working: false,
             progress: None,
@@ -177,6 +207,9 @@ impl View {
             warning: None,
             message: None,
             auto,
+            ready: None,
+            update_fallback: None,
+            _inputs: inputs,
         };
         if remembered.is_some() {
             view.working = view.send.try_send(Action::Restore).is_ok();
@@ -236,8 +269,37 @@ impl View {
                 self.progress = None;
                 self.challenge = None;
             }
+            Event::UpdateReady(staged) => {
+                self.update_fallback = None;
+                self.ready = Some(staged);
+            }
+            Event::UpdateFailed(version, url) => self.update_fallback = Some((version, url)),
         }
         self.refresh_tray();
+    }
+    // Replace Connect only between tasks, never during an install, a renewal or a sign-in.
+    fn apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.working
+            || self.progress.is_some()
+            || self.account
+            || self.pending.is_some()
+            || self.challenge.is_some()
+        {
+            return;
+        }
+        let Some(staged) = self.ready.take() else {
+            return;
+        };
+        match crate::update::launch(&staged, !crate::tray::visible()) {
+            Ok(()) => cx.quit(),
+            Err(_) => {
+                let url = format!(
+                    "https://github.com/tronschell/exia-connect/releases/tag/v{}",
+                    staged.version
+                );
+                self.update_fallback = Some((staged.version, url));
+            }
+        }
     }
     fn submit(&mut self, action: Action, cx: &mut Context<Self>) {
         if self.working {
@@ -278,7 +340,7 @@ impl View {
                 cx.notify();
                 return;
             }
-            self.code = field(window, cx, "Verification code", true);
+            self.code.update(cx, |s, cx| s.set_value("", window, cx));
             self.answer(Reply::SubmitCode(code), cx);
         } else {
             let email = self.email.read(cx).value().trim().to_owned();
@@ -288,7 +350,10 @@ impl View {
                 cx.notify();
                 return;
             }
-            self.password = field(window, cx, "Password", true);
+            if self.working {
+                return;
+            }
+            self.password.update(cx, |s, cx| s.set_value("", window, cx));
             self.submit(Action::Login(email, password, self.pending.clone()), cx);
         }
     }
@@ -386,8 +451,8 @@ impl View {
             secondary("back", "Cancel")
                 .disabled(self.working && !verifying)
                 .on_click(cx.listener(|v, _, window, cx| {
-                    v.password = field(window, cx, "Password", true);
-                    v.code = field(window, cx, "Verification code", true);
+                    v.password.update(cx, |s, cx| s.set_value("", window, cx));
+                    v.code.update(cx, |s, cx| s.set_value("", window, cx));
                     v.answer(Reply::Abort, cx);
                     v.account = false;
                     v.pending = None;
@@ -684,7 +749,12 @@ impl View {
                 ),
         );
         let mut panel = column().gap_4().child(group).child(foot);
-        if let Some((version, url)) = &self.releases.desktop {
+        if let Some((version, url)) = self
+            .releases
+            .desktop
+            .as_ref()
+            .or(self.update_fallback.as_ref())
+        {
             let url = url.clone();
             panel = panel.child(
                 Button::new("desktop-update")

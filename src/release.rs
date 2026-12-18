@@ -150,7 +150,7 @@ impl Release {
     }
 }
 
-fn digest_hex(digest: Sha256) -> String {
+pub fn digest_hex(digest: Sha256) -> String {
     digest
         .finalize()
         .iter()
@@ -166,7 +166,7 @@ fn client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(300))
         .build()?)
 }
-async fn feed(url: &str) -> Result<Option<Vec<u8>>> {
+async fn feed(url: &str, limit: usize) -> Result<Option<Vec<u8>>> {
     let mut response = client()?
         .get(url)
         .header(
@@ -183,7 +183,7 @@ async fn feed(url: &str) -> Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
-            chunk.len() + buf.len() <= 64 * 1024,
+            chunk.len() + buf.len() <= limit,
             "Unexpected release response."
         );
         buf.extend_from_slice(&chunk);
@@ -191,7 +191,25 @@ async fn feed(url: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
-pub async fn connect_update() -> Result<Option<(String, String)>> {
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectUpdate {
+    pub version: String,
+    pub installer: &'static str,
+    pub url: String,
+    pub sums: String,
+}
+pub fn connect_installer() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some("Exia-Connect-macOS-arm64.zip"),
+        ("windows", "x86_64") => Some("Exia-Connect-Windows-x64.exe"),
+        _ => None,
+    }
+}
+pub fn newer(candidate: &str, current: &str) -> bool {
+    matches!((version(candidate), version(current)), (Ok(a), Ok(b)) if a > b)
+}
+
+pub async fn connect_update() -> Result<Option<ConnectUpdate>> {
     #[derive(Deserialize)]
     struct Asset {
         name: String,
@@ -202,43 +220,51 @@ pub async fn connect_update() -> Result<Option<(String, String)>> {
     struct ConnectRelease {
         tag_name: String,
         assets: Vec<Asset>,
-        prerelease: bool,
         draft: bool,
     }
-    let installer = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "Exia-Connect-macOS-arm64.zip",
-        ("windows", "x86_64") => "Exia-Connect-Windows-x64.exe",
-        _ => return Ok(None),
+    let Some(installer) = connect_installer() else {
+        return Ok(None);
     };
-    // GitHub returns 404 until the first stable release. Keep preview builds opt-in.
-    let Some(bytes) =
-        feed("https://api.github.com/repos/tronschell/exia-connect/releases/latest").await?
+    let Some(bytes) = feed(
+        "https://api.github.com/repos/tronschell/exia-connect/releases?per_page=10",
+        1024 * 1024,
+    )
+    .await?
     else {
         return Ok(None);
     };
-    let record: ConnectRelease = serde_json::from_slice(&bytes)?;
-    let Some(tag) = record.tag_name.strip_prefix('v') else {
+    let records: Vec<ConnectRelease> = serde_json::from_slice(&bytes)?;
+    let ready = |r: &ConnectRelease, name: &str| {
+        r.assets
+            .iter()
+            .any(|a| a.name == name && a.state == "uploaded" && a.size > 0)
+    };
+    // Preview releases count: every Connect build so far is a preview.
+    let Some(tag) = records
+        .iter()
+        .filter(|r| !r.draft && ready(r, installer) && ready(r, "SHA256SUMS.txt"))
+        .filter_map(|r| r.tag_name.strip_prefix('v'))
+        .filter(|tag| version(tag).is_ok())
+        .max_by_key(|tag| version(tag).unwrap_or_default())
+    else {
         return Ok(None);
     };
-    if record.draft
-        || record.prerelease
-        || version(tag)? <= version(env!("CARGO_PKG_VERSION"))?
-        || !record
-            .assets
-            .iter()
-            .any(|a| a.name == installer && a.state == "uploaded" && a.size > 0)
-    {
+    if !newer(tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
-    // Construct only the expected repository URL. Never open a URL supplied by a feed.
-    let url =
-        format!("https://github.com/tronschell/exia-connect/releases/download/v{tag}/{installer}");
-    Ok(Some((tag.into(), url)))
+    // Construct only the expected repository URLs. Never follow a URL supplied by a feed.
+    let base = format!("https://github.com/tronschell/exia-connect/releases/download/v{tag}");
+    Ok(Some(ConnectUpdate {
+        version: tag.into(),
+        installer,
+        url: format!("{base}/{installer}"),
+        sums: format!("{base}/SHA256SUMS.txt"),
+    }))
 }
 
 pub async fn latest(platform: Platform) -> Result<Option<Release>> {
     let url = format!("{HOST}/{}/latest.json", platform.name());
-    let Some(bytes) = feed(&url).await? else {
+    let Some(bytes) = feed(&url, 64 * 1024).await? else {
         return Ok(None);
     };
     let mut r: Release = serde_json::from_slice(&bytes)?;

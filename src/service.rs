@@ -13,6 +13,10 @@ use isideload::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use zeroize::Zeroizing;
@@ -62,6 +66,8 @@ pub enum Event {
     Message(String),
     Failed(String),
     Done,
+    UpdateReady(crate::update::Staged),
+    UpdateFailed(String, String),
 }
 
 // The key is a digest of the original target, never an Apple login or a password.
@@ -113,6 +119,8 @@ struct Service {
     last_check: Option<Instant>,
     plans: HashMap<String, Plan>,
     auto: bool,
+    updating: Option<String>,
+    update_failed: Arc<AtomicBool>,
 }
 
 // Only the user's preference goes into the settings file, never Apple credentials.
@@ -149,6 +157,8 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
                 current: Config::default(),
                 last_check: None,
                 plans: HashMap::new(),
+                updating: None,
+                update_failed: Arc::new(AtomicBool::new(false)),
             };
             match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(3)
@@ -207,7 +217,7 @@ impl Service {
             release::connect_update()
         );
         if let Ok(update) = desktop {
-            self.current.desktop = update;
+            self.update_connect(update);
         }
         self.last_check = Some(Instant::now());
         let ok = matches!(ios, Ok(Some(_)));
@@ -225,6 +235,40 @@ impl Service {
             self.current.mac = release;
         }
         self.send(Event::Releases(self.current.clone(), ok));
+    }
+    // Download a newer Connect in the background. The window applies it once nothing is running.
+    fn update_connect(&mut self, update: Option<release::ConnectUpdate>) {
+        if self.update_failed.swap(false, Ordering::SeqCst) {
+            self.updating = None;
+        }
+        self.current.desktop = None;
+        let Some(u) = update else {
+            if self.updating.is_none() {
+                crate::update::clean();
+            }
+            return;
+        };
+        if !crate::setup::running_managed() {
+            self.current.desktop = Some((u.version, u.url));
+            return;
+        }
+        if self.updating.as_deref() == Some(u.version.as_str()) {
+            return;
+        }
+        self.updating = Some(u.version.clone());
+        let out = self.out.clone();
+        let failed = self.update_failed.clone();
+        tokio::spawn(async move {
+            match crate::update::download(&u).await {
+                Ok(staged) => {
+                    let _ = out.try_send(Event::UpdateReady(staged));
+                }
+                Err(_) => {
+                    failed.store(true, Ordering::SeqCst);
+                    let _ = out.try_send(Event::UpdateFailed(u.version, u.url));
+                }
+            }
+        });
     }
     async fn scan(&mut self, background: bool) {
         let mut rows = vec![];
