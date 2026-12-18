@@ -18,9 +18,10 @@ use std::{
 };
 
 pub fn requested() -> bool {
+    // One program: the downloaded copy installs itself, the installed copy runs Connect.
     #[cfg(windows)]
     {
-        cfg!(feature = "setup")
+        update_request().is_some() || !running_installed()
     }
     #[cfg(target_os = "macos")]
     {
@@ -147,18 +148,34 @@ fn stage(folder: &Path) -> Result<()> {
     );
     Ok(())
 }
-#[cfg(all(windows, feature = "setup"))]
-fn stage(folder: &Path) -> Result<()> {
-    static PAYLOAD: &[u8] = include_bytes!(env!("EXIA_SETUP_ZIP"));
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(PAYLOAD))
-        .context("Download the installer again.")?;
-    zip.extract(folder)
-        .context("Check free space and app folder permissions.")?;
-    Ok(())
+#[cfg(windows)]
+fn running_installed() -> bool {
+    let same = |a: &Path, b: &Path| match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+        _ => false,
+    };
+    match (std::env::current_exe(), target()) {
+        (Ok(exe), Ok(location)) => same(&exe, &binary(&location)),
+        _ => false,
+    }
 }
-#[cfg(all(windows, not(feature = "setup")))]
-fn stage(_: &Path) -> Result<()> {
-    bail!("Open the installer instead.")
+#[cfg(windows)]
+fn stage(folder: &Path) -> Result<()> {
+    const NOTICES: [(&str, &[u8]); 3] = [
+        ("LICENSE", include_bytes!("../LICENSE")),
+        ("LGPL-2.1.txt", include_bytes!("../licenses/LGPL-2.1.txt")),
+        ("NOTICES.md", include_bytes!("../licenses/NOTICES.md")),
+    ];
+    let fail = "Check free space and app folder permissions.";
+    fs::create_dir_all(folder).context(fail)?;
+    fs::copy(std::env::current_exe()?, binary(folder)).context(fail)?;
+    for (name, text) in NOTICES {
+        fs::write(folder.join(name), text).context(fail)?;
+    }
+    Ok(())
 }
 #[cfg(windows)]
 fn start_link(exe: &Path) -> bool {

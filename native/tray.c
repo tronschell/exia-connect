@@ -11,7 +11,7 @@
 #define EXIA_TRAY_MSG (WM_APP + 0x375)
 static UINT taskbar_created;
 static NOTIFYICONDATAW icon;
-static BOOL exiting, busy, added;
+static BOOL busy, added;
 
 typedef struct {
     WCHAR text[256];
@@ -59,11 +59,15 @@ static HBITMAP device_symbol(const DeviceRow *row) {
     }
     return image;
 }
-static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR data) {
-    (void)data;
+// Rust opens the window on request. The icon has its own hidden window, so
+// Connect drops the app window and its graphics memory while it sits in the tray.
+extern void connect_tray_request(int kind);
+static HWND tray_window;
+static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     if (taskbar_created && msg == taskbar_created) {
         added=Shell_NotifyIconW(NIM_ADD,&icon);
-        if (!added) ShowWindow(w,SW_RESTORE);
+        if (!added) connect_tray_request(1);
+        return 0;
     } else if (msg == EXIA_TRAY_MSG) {
         if (lp == WM_LBUTTONUP || lp == NIN_SELECT || lp == NIN_KEYSELECT || lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
             POINT p;
@@ -102,42 +106,63 @@ static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR i
             DestroyMenu(menu);
             for (int i=0;i<count;i++) if (symbols[i]) DeleteObject(symbols[i]);
             PostMessageW(w,WM_NULL,0,0);
-            if (cmd==1) { ShowWindow(w,SW_RESTORE); SetForegroundWindow(w); }
-            if (cmd==2 && !busy) {exiting=TRUE;PostMessageW(w,WM_CLOSE,0,0);}
+            if (cmd==1) connect_tray_request(1);
+            if (cmd==2 && !busy) connect_tray_request(2);
         }
         return 0;
-    } else if (msg==WM_NCDESTROY) {
-        if(added) Shell_NotifyIconW(NIM_DELETE,&icon);
-        added=FALSE;
-        RemoveWindowSubclass(w,tray_proc,id);
     }
-    return DefSubclassProc(w,msg,wp,lp);
+    return DefWindowProcW(w,msg,wp,lp);
 }
 
-int connect_tray_start(void *handle) {
-    HWND w=(HWND)handle;
-    if (!w || !SetWindowSubclass(w,tray_proc,1,0))return 0;
+int connect_tray_start(void) {
+    // A never-shown top-level window: message-only windows miss TaskbarCreated.
+    WNDCLASSW type = {0};
+    type.lpfnWndProc = tray_proc;
+    type.hInstance = GetModuleHandleW(NULL);
+    type.lpszClassName = L"ExiaConnectTray";
+    if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
+    tray_window = CreateWindowExW(WS_EX_TOOLWINDOW, type.lpszClassName, L"Exia Connect", WS_POPUP,
+                                  0, 0, 0, 0, NULL, NULL, type.hInstance, NULL);
+    if (!tray_window) return 0;
     taskbar_created=RegisterWindowMessageW(L"TaskbarCreated");
     icon.cbSize=sizeof(icon);
-    icon.hWnd=w;
+    icon.hWnd=tray_window;
     icon.uID=1;
     icon.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
     icon.uCallbackMessage=EXIA_TRAY_MSG;
     icon.hIcon=LoadIconW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(101));
     lstrcpynW(icon.szTip,L"Exia Connect",ARRAYSIZE(icon.szTip));
     added=icon.hIcon && Shell_NotifyIconW(NIM_ADD,&icon);
-    if(!added) RemoveWindowSubclass(w,tray_proc,1);
+    if (!added) {
+        DestroyWindow(tray_window);
+        tray_window=NULL;
+    }
     return added;
 }
-int connect_tray_hide(void) {
-    if(!added || exiting) return 0;
-    ShowWindow(icon.hWnd,SW_HIDE);
-    return 1;
+void connect_tray_stop(void) {
+    if (added) Shell_NotifyIconW(NIM_DELETE,&icon);
+    added=FALSE;
+    if (tray_window) DestroyWindow(tray_window);
+    tray_window=NULL;
 }
 void connect_tray_reveal(void) {
-    if(added && !exiting) PostMessageW(icon.hWnd, EXIA_TRAY_MSG, icon.uID, NIN_KEYSELECT);
+    if(added) PostMessageW(tray_window, EXIA_TRAY_MSG, icon.uID, NIN_KEYSELECT);
 }
 void connect_tray_busy(int value) {busy=value!=0;}
+void connect_window_front(void *handle) {
+    HWND w=(HWND)handle;
+    ShowWindow(w, IsIconic(w) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(w);
+}
+int connect_window_visible(void *handle) {
+    HWND w=(HWND)handle;
+    return IsWindowVisible(w) && !IsIconic(w);
+}
+// Return heap pages freed with the window and trim what Connect no longer touches.
+void connect_release_memory(void) {
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
 
 // Use the per-user Start Menu. No elevated installer, registry hooks or scheduled tasks.
 int connect_start_link(const wchar_t* exe) {
@@ -165,7 +190,6 @@ int connect_start_link(const wchar_t* exe) {
     if(SUCCEEDED(init))CoUninitialize();
     return SUCCEEDED(hr);
 }
-int connect_tray_visible(void) { return added && IsWindowVisible(icon.hWnd) && !IsIconic(icon.hWnd); }
 int connect_wait_exit(unsigned long pid, unsigned long ms) {
     HANDLE process=OpenProcess(SYNCHRONIZE,FALSE,(DWORD)pid);
     if (!process) return GetLastError()==ERROR_INVALID_PARAMETER;

@@ -1,6 +1,6 @@
 use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::ffi::c_void;
+use std::{ffi::c_void, sync::OnceLock};
 
 unsafe extern "C" {
     fn connect_tray_clear();
@@ -10,54 +10,71 @@ unsafe extern "C" {
         state: *const std::ffi::c_char,
         update: i32,
     );
-    fn connect_tray_start(handle: *mut c_void) -> i32;
-    fn connect_tray_hide() -> i32;
+    fn connect_tray_start() -> i32;
+    fn connect_tray_stop();
     fn connect_tray_reveal();
     fn connect_tray_busy(busy: i32);
-    fn connect_tray_visible() -> i32;
+    fn connect_window_front(handle: *mut c_void);
+    fn connect_window_visible(handle: *mut c_void) -> i32;
+    fn connect_release_memory();
     fn connect_wait_exit(pid: u32, ms: u32) -> i32;
-    #[cfg(target_os = "macos")]
-    fn connect_tray_show();
 }
 
-// The native controls and these calls stay on the window's main thread.
-pub fn start(window: &Window) -> bool {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return false;
-    };
-    let ptr = match handle.as_raw() {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Open,
+    Quit,
+}
+
+static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
+
+// The menu bar or tray menu asks for the window or to quit. GPUI handles it on its main thread.
+#[unsafe(no_mangle)]
+extern "C" fn connect_tray_request(kind: i32) {
+    if let Some(send) = REQUESTS.get() {
+        let _ = send.try_send(if kind == 2 { Request::Quit } else { Request::Open });
+    }
+}
+
+fn native(window: &Window) -> Option<*mut c_void> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
         #[cfg(target_os = "macos")]
-        RawWindowHandle::AppKit(v) => v.ns_view.as_ptr(),
+        RawWindowHandle::AppKit(v) => Some(v.ns_view.as_ptr()),
         #[cfg(windows)]
-        RawWindowHandle::Win32(v) => v.hwnd.get() as *mut c_void,
-        _ => return false,
-    };
-    unsafe { connect_tray_start(ptr) != 0 }
-}
-pub fn hide() -> bool {
-    unsafe { connect_tray_hide() != 0 }
-}
-pub fn collapse() -> bool {
-    if !hide() {
-        return false;
+        RawWindowHandle::Win32(v) => Some(v.hwnd.get() as *mut c_void),
+        _ => None,
     }
-    unsafe {
-        connect_tray_reveal();
-    }
-    true
 }
-pub fn visible() -> bool {
-    unsafe { connect_tray_visible() != 0 }
+
+// The native controls and these calls stay on GPUI's main thread.
+pub fn start() -> Option<async_channel::Receiver<Request>> {
+    let (send, requests) = async_channel::unbounded();
+    REQUESTS.set(send).ok()?;
+    (unsafe { connect_tray_start() } != 0).then_some(requests)
+}
+pub fn stop() {
+    unsafe { connect_tray_stop() }
+}
+pub fn reveal() {
+    unsafe { connect_tray_reveal() }
+}
+pub fn front(window: &Window) {
+    if let Some(handle) = native(window) {
+        unsafe { connect_window_front(handle) }
+    }
+}
+pub fn visible(window: &Window) -> bool {
+    native(window).is_some_and(|handle| unsafe { connect_window_visible(handle) != 0 })
+}
+pub fn release_memory() {
+    unsafe { connect_release_memory() }
 }
 pub fn wait_exit(pid: u32, ms: u32) -> bool {
     unsafe { connect_wait_exit(pid, ms) != 0 }
 }
 pub fn busy(value: bool) {
     unsafe { connect_tray_busy(value as i32) }
-}
-#[cfg(target_os = "macos")]
-pub fn reopen(_: &mut gpui_kit::App) {
-    unsafe { connect_tray_show() }
 }
 pub fn clear() {
     unsafe {

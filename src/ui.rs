@@ -47,12 +47,9 @@ pub struct View {
     account: bool,
     teams: Vec<String>,
     team: usize,
-    email: Entity<InputState>,
-    password: Entity<InputState>,
-    code: Entity<InputState>,
+    fields: Option<Fields>,
     challenge: Option<(TwoFactorCallbackParams, Challenge)>,
     pair: Option<(String, PairReply)>,
-    pin: Entity<InputState>,
     working: bool,
     progress: Option<(String, String, Option<Transfer>)>,
     error: Option<String>,
@@ -61,8 +58,26 @@ pub struct View {
     auto: bool,
     ready: Option<crate::update::Staged>,
     update_fallback: Option<(String, String)>,
-    _inputs: Vec<Subscription>,
+    tray: bool,
 }
+
+// Text fields belong to a window. They're rebuilt with their text whenever the window reopens.
+struct Fields {
+    email: Entity<InputState>,
+    password: Entity<InputState>,
+    code: Entity<InputState>,
+    pin: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+// The view and the service outlive the window: closing to the tray drops the
+// window with its GPU surfaces and caches, and Open builds a new one.
+struct Shell {
+    view: Entity<View>,
+    window: Option<AnyWindowHandle>,
+    bounds: Option<WindowBounds>,
+}
+impl Global for Shell {}
 
 fn column() -> Div {
     div().flex().flex_col()
@@ -115,33 +130,32 @@ fn field(
     cx: &mut Context<View>,
     hint: &'static str,
     secure: bool,
+    text: &str,
 ) -> Entity<InputState> {
-    cx.new(|cx| InputState::new(window, cx).placeholder(hint).masked(secure))
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(hint)
+            .masked(secure)
+            .default_value(text.to_owned())
+    })
 }
 
 impl View {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(tray: bool, cx: &mut Context<Self>) -> Self {
         let auto = service::auto_preference();
-        let remembered = crate::account::saved_sign_in().map(|s| s.email);
+        let remembered = crate::account::saved_sign_in().is_some();
         let (send, events) = service::start(auto);
-        let tray = crate::tray::start(window);
-        if !tray {
-            window.activate_window();
-        }
-        let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            if tray && crate::tray::hide() {
-                return false;
-            }
-            weak.upgrade()
-                .is_none_or(|view| view.read(cx).progress.is_none())
-        });
         let listener = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
+                let done = matches!(event, Event::Done);
                 if this
                     .update(cx, |v, cx| {
                         v.receive(event);
                         v.apply_update(cx);
+                        // Installs and renewals in the tray leave large buffers behind. Return them.
+                        if done && cx.try_global::<Shell>().is_some_and(|s| s.window.is_none()) {
+                            crate::tray::release_memory();
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -150,34 +164,6 @@ impl View {
                 }
             }
         });
-        let email = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Apple Account email")
-                .default_value(remembered.clone().unwrap_or_default())
-        });
-        let password = field(window, cx, "Password", true);
-        let code = field(window, cx, "Verification code", true);
-        let inputs = vec![
-            cx.subscribe_in(&email, window, |v, _, e: &InputEvent, w, cx| {
-                if matches!(e, InputEvent::PressEnter { .. }) {
-                    if v.password.read(cx).value().is_empty() {
-                        v.password.update(cx, |s, cx| s.focus(w, cx));
-                    } else {
-                        v.sign_in(w, cx);
-                    }
-                }
-            }),
-            cx.subscribe_in(&password, window, |v, _, e: &InputEvent, w, cx| {
-                if matches!(e, InputEvent::PressEnter { .. }) {
-                    v.sign_in(w, cx);
-                }
-            }),
-            cx.subscribe_in(&code, window, |v, _, e: &InputEvent, w, cx| {
-                if matches!(e, InputEvent::PressEnter { .. }) {
-                    v.sign_in(w, cx);
-                }
-            }),
-        ];
         let mut view = Self {
             send,
             _listener: listener,
@@ -199,12 +185,9 @@ impl View {
             account: false,
             teams: vec![],
             team: 0,
-            email,
-            password,
-            code,
+            fields: None,
             challenge: None,
             pair: None,
-            pin: field(window, cx, "Code", false),
             working: false,
             progress: None,
             error: None,
@@ -213,12 +196,81 @@ impl View {
             auto,
             ready: None,
             update_fallback: None,
-            _inputs: inputs,
+            tray,
         };
-        if remembered.is_some() {
+        if remembered {
             view.working = view.send.try_send(Action::Restore).is_ok();
         }
         view
+    }
+    fn input(&self) -> &Fields {
+        self.fields.as_ref().expect("Fields exist while a window is open")
+    }
+    // Build the text fields for a new window, keeping anything typed before it closed.
+    fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = |f: &Entity<InputState>, cx: &App| f.read(cx).value().to_string();
+        let old = self.fields.take();
+        let email = match &old {
+            Some(f) => text(&f.email, cx),
+            None => crate::account::saved_sign_in()
+                .map(|s| s.email)
+                .unwrap_or_default(),
+        };
+        let password = Zeroizing::new(old.as_ref().map(|f| text(&f.password, cx)).unwrap_or_default());
+        let code = old.as_ref().map(|f| text(&f.code, cx)).unwrap_or_default();
+        let pin = old.as_ref().map(|f| text(&f.pin, cx)).unwrap_or_default();
+        drop(old);
+        let email = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Apple Account email")
+                .default_value(email)
+        });
+        let password = field(window, cx, "Password", true, password.as_str());
+        let code = field(window, cx, "Verification code", true, &code);
+        let pin = field(window, cx, "Code", false, &pin);
+        let subscriptions = vec![
+            cx.subscribe_in(&email, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    if v.input().password.read(cx).value().is_empty() {
+                        v.input().password.update(cx, |s, cx| s.focus(w, cx));
+                    } else {
+                        v.sign_in(w, cx);
+                    }
+                }
+            }),
+            cx.subscribe_in(&password, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    v.sign_in(w, cx);
+                }
+            }),
+            cx.subscribe_in(&code, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    v.sign_in(w, cx);
+                }
+            }),
+        ];
+        self.fields = Some(Fields {
+            email,
+            password,
+            code,
+            pin,
+            _subscriptions: subscriptions,
+        });
+        let tray = self.tray;
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            if tray {
+                retire(window, cx);
+                return true;
+            }
+            let close = weak
+                .upgrade()
+                .is_none_or(|view| view.read(cx).progress.is_none());
+            if close {
+                cx.quit();
+            }
+            close
+        });
     }
     fn receive(&mut self, event: Event) {
         match event {
@@ -296,7 +348,7 @@ impl View {
         let Some(staged) = self.ready.take() else {
             return;
         };
-        match crate::update::launch(&staged, !crate::tray::visible()) {
+        match crate::update::launch(&staged, !window_visible(cx)) {
             Ok(()) => cx.quit(),
             Err(_) => {
                 let url = format!(
@@ -332,7 +384,7 @@ impl View {
             self.account = true;
             self.details = false;
             self.refresh_tray();
-            self.email.update(cx, |s, cx| s.focus(w, cx));
+            self.input().email.update(cx, |s, cx| s.focus(w, cx));
             cx.notify();
         } else {
             self.submit(Action::Install(d, r), cx);
@@ -349,7 +401,10 @@ impl View {
         if let Some((_, reply)) = self.pair.take() {
             let _ = reply.send(code);
         }
-        self.pin = field(window, cx, "Code", false);
+        let pin = field(window, cx, "Code", false, "");
+        if let Some(f) = self.fields.as_mut() {
+            f.pin = pin;
+        }
         self.error = None;
         cx.notify();
     }
@@ -359,9 +414,9 @@ impl View {
             .gap_4()
             .child(title("Pair Apple TV"))
             .child(caption(format!("Enter the code shown on {name}.")))
-            .child(Input::new(&self.pin).large().aria_label("Code"))
+            .child(Input::new(&self.input().pin).large().aria_label("Code"))
             .child(primary("pair-code", "Pair").on_click(cx.listener(|v, _, w, cx| {
-                let code = v.pin.read(cx).value().trim().to_owned();
+                let code = v.input().pin.read(cx).value().trim().to_owned();
                 v.send_code(Some(code), w, cx)
             })))
             .child(
@@ -371,17 +426,17 @@ impl View {
     }
     fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.challenge.is_some() {
-            let code = self.code.read(cx).value().trim().to_owned();
+            let code = self.input().code.read(cx).value().trim().to_owned();
             if code.len() != 6 || !code.bytes().all(|v| v.is_ascii_digit()) {
                 self.error = Some("Enter the six digits Apple sent you.".into());
                 cx.notify();
                 return;
             }
-            self.code.update(cx, |s, cx| s.set_value("", window, cx));
+            self.input().code.update(cx, |s, cx| s.set_value("", window, cx));
             self.answer(Reply::SubmitCode(code), cx);
         } else {
-            let email = self.email.read(cx).value().trim().to_owned();
-            let password = Zeroizing::new(self.password.read(cx).value().to_string());
+            let email = self.input().email.read(cx).value().trim().to_owned();
+            let password = Zeroizing::new(self.input().password.read(cx).value().to_string());
             if email.is_empty() || password.is_empty() {
                 self.error = Some("Enter your email and password.".into());
                 cx.notify();
@@ -390,7 +445,7 @@ impl View {
             if self.working {
                 return;
             }
-            self.password.update(cx, |s, cx| s.set_value("", window, cx));
+            self.input().password.update(cx, |s, cx| s.set_value("", window, cx));
             self.submit(Action::Login(email, password, self.pending.clone()), cx);
         }
     }
@@ -414,7 +469,7 @@ impl View {
                     s.child(caption("Incorrect code. Try again."))
                 })
                 .child(
-                    Input::new(&self.code)
+                    Input::new(&self.input().code)
                         .large()
                         .aria_label("Verification code"),
                 );
@@ -439,13 +494,13 @@ impl View {
         } else {
             view = view
                 .child(
-                    Input::new(&self.email)
+                    Input::new(&self.input().email)
                         .large()
                         .aria_label("Apple Account email")
                         .disabled(self.working),
                 )
                 .child(
-                    Input::new(&self.password)
+                    Input::new(&self.input().password)
                         .large()
                         .aria_label("Password")
                         .disabled(self.working),
@@ -552,8 +607,8 @@ impl View {
             secondary("back", "Cancel")
                 .disabled(self.working && !verifying)
                 .on_click(cx.listener(|v, _, window, cx| {
-                    v.password.update(cx, |s, cx| s.set_value("", window, cx));
-                    v.code.update(cx, |s, cx| s.set_value("", window, cx));
+                    v.input().password.update(cx, |s, cx| s.set_value("", window, cx));
+                    v.input().code.update(cx, |s, cx| s.set_value("", window, cx));
                     v.answer(Reply::Abort, cx);
                     v.account = false;
                     v.pending = None;
@@ -725,7 +780,7 @@ impl View {
                 let dest = d.clone();
                 button = button.on_click(cx.listener(move |v, _, w, cx| {
                         v.submit(Action::Pair(dest.clone()), cx);
-                        v.pin.update(cx, |s, cx| s.focus(w, cx));
+                        v.input().pin.update(cx, |s, cx| s.focus(w, cx));
                     }));
             } else if let Some(release) = available {
                 let dest = d.clone();
@@ -889,7 +944,7 @@ impl View {
                     v.pending = None;
                     v.account = true;
                     v.options = false;
-                    v.email.update(cx, |s, cx| s.focus(w, cx));
+                    v.input().email.update(cx, |s, cx| s.focus(w, cx));
                     cx.notify();
                 },
             )));
@@ -1026,11 +1081,15 @@ impl Render for View {
                     .icon(IconName::ChevronDown)
                     .accessibility_label("Collapse to tray")
                     .tooltip("Collapse to tray")
-                    .on_click(|_, window, _| {
-                        if !crate::tray::collapse() {
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        if v.tray {
+                            retire(window, cx);
+                            window.remove_window();
+                            crate::tray::reveal();
+                        } else {
                             window.minimize_window();
                         }
-                    }),
+                    })),
             );
             header = header.child(
                 Button::new("options")
@@ -1102,4 +1161,107 @@ impl Render for View {
             .items_center()
             .child(body.flex_none())
     }
+}
+
+// Starts Connect: the service, the menu bar or tray icon and, unless launched hidden, the window.
+pub fn launch(hidden: bool, cx: &mut App) {
+    let requests = crate::tray::start();
+    let tray = requests.is_some();
+    let view = cx.new(|cx| View::new(tray, cx));
+    cx.set_global(Shell {
+        view,
+        window: None,
+        bounds: None,
+    });
+    if let Some(requests) = requests {
+        cx.on_app_quit(|_| {
+            crate::tray::stop();
+            async {}
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            while let Ok(request) = requests.recv().await {
+                let _ = cx.update(|cx| match request {
+                    crate::tray::Request::Open => show(cx),
+                    crate::tray::Request::Quit => {
+                        let shell = cx.global::<Shell>();
+                        if !shell.view.read(cx).working {
+                            cx.quit();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    if !hidden || !tray {
+        show(cx);
+    }
+}
+
+// Brings the window forward, building it again if it was closed to the tray.
+pub fn show(cx: &mut App) {
+    let Some((view, window, bounds)) = cx
+        .try_global::<Shell>()
+        .map(|s| (s.view.clone(), s.window, s.bounds))
+    else {
+        return;
+    };
+    if let Some(handle) = window
+        && handle
+            .update(cx, |_, window, _| crate::tray::front(window))
+            .is_ok()
+    {
+        return;
+    }
+    let bounds = bounds.unwrap_or_else(|| {
+        WindowBounds::Windowed(Bounds::centered(None, size(px(524.), px(494.)), cx))
+    });
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(470.), px(330.))),
+        app_id: Some("com.projectexia.connect".into()),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Exia Connect".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| {
+        view.update(cx, |v, cx| v.attach(window, cx));
+        view.clone()
+    }) {
+        Ok((handle, _)) => {
+            cx.global_mut::<Shell>().window = Some(handle);
+            let _ = handle.update(cx, |_, window, _| crate::tray::front(window));
+            cx.activate(true);
+        }
+        Err(e) => {
+            eprintln!("Unable to open Exia Connect. {e}");
+            if !cx.global::<Shell>().view.read(cx).tray {
+                cx.quit();
+            }
+        }
+    }
+}
+
+// The window is closing to the tray: remember where it was, then return the memory it used.
+fn retire(window: &mut Window, cx: &mut App) {
+    let shell = cx.global_mut::<Shell>();
+    shell.bounds = Some(window.window_bounds());
+    shell.window = None;
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(2))
+            .await;
+        let _ = cx.update(|_| crate::tray::release_memory());
+    })
+    .detach();
+}
+
+fn window_visible(cx: &mut App) -> bool {
+    cx.try_global::<Shell>()
+        .and_then(|shell| shell.window)
+        .and_then(|handle| handle.update(cx, |_, window, _| crate::tray::visible(window)).ok())
+        .unwrap_or(false)
 }

@@ -8,18 +8,14 @@ license = "MIT"
 description = "A desktop installer and renewal utility for Exia"
 repository = "https://github.com/tronschell/exia-connect"
 
-[features]
-setup = []
-
 [dependencies]
 raw-window-handle = "=0.6.2"
 anyhow = "1"
 apple-codesign-quick = "=0.1.0"
 async-channel = "2.5"
 gpui-kit = "=0.7.2"
-idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "afc", "installation_proxy", "pair", "tcp", "amfi", "remote_pairing", "rsd", "tunnel_tcp_stack"] }
+idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "afc", "installation_proxy", "pair", "tcp"] }
 isideload = "=0.6.3"
-mdns-sd = "=0.23.0"
 plist = "1.10"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -30,6 +26,11 @@ zeroize = "1.9"
 tempfile = "3"
 tokio = { version = "1.54", features = ["rt-multi-thread","time","sync","macros"] }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+# Apple TV over the network without Xcode. Macs pair and install through Xcode instead.
+[target.'cfg(windows)'.dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = ["amfi", "remote_pairing", "rsd", "tunnel_tcp_stack"] }
+mdns-sd = "=0.23.0"
 
 [build-dependencies]
 cc = "=1.14.0"
@@ -43,3 +44,29 @@ debug = 0
 
 [profile.release]
 strip = true
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+
+# Signing hashes every file in the app and installs move it through zip and TLS:
+# keep those crates at full speed while the rest of Connect builds for size.
+[profile.release.package.sha1]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.zip]
+opt-level = 3
+[profile.release.package.apple-codesign-quick]
+opt-level = 3
+[profile.release.package.ring]
+opt-level = 3
+[profile.release.package.rustls]
+opt-level = 3
+[profile.release.package.idevice]
+opt-level = 3
