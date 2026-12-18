@@ -53,6 +53,7 @@ pub enum Action {
     SignOut,
     Team(usize),
     Install(Device, Release),
+    Pair(Device),
     Auto(bool),
     #[cfg(target_os = "macos")]
     DownloadMac(Release),
@@ -62,6 +63,7 @@ pub enum Event {
     Releases(Config, bool),
     Signing(Vec<String>, usize, bool),
     Challenge(TwoFactorCallbackParams, Challenge),
+    PairCode(String, PairReply),
     Progress(String, String, Option<Transfer>),
     Message(String),
     Failed(String),
@@ -81,6 +83,7 @@ struct Plan {
     receipt: Receipt,
     next_attempt: Option<Instant>,
 }
+pub type PairReply = tokio::sync::oneshot::Sender<Option<String>>;
 const THREE_DAYS: Duration = Duration::from_secs(3 * 86400);
 const POLL: Duration = Duration::from_secs(6 * 3600);
 const FRESH: Duration = Duration::from_secs(15 * 60);
@@ -148,6 +151,8 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
         .name("connect".into())
         .stack_size(12 * 1024 * 1024)
         .spawn(move || {
+            #[cfg(not(target_os = "macos"))]
+            crate::tv::start();
             let mut svc = Service {
                 auto,
                 signer: None,
@@ -281,7 +286,9 @@ impl Service {
                     let mut installed = None;
                     let mut expires = None;
                     let id = d.id();
-                    if let Some(signer) = &self.signer {
+                    if let Some(signer) = &self.signer
+                        && !d.pairing()
+                    {
                         let bundle = signer.bundle();
                         match d.installed(&bundle).await {
                             Ok(found) => {
@@ -511,6 +518,28 @@ impl Service {
             }
             Action::Install(d, r) => {
                 self.install(&d, &r, None).await?;
+                self.scan(false).await;
+            }
+            Action::Pair(d) => {
+                let tx = self.out.clone();
+                let name = d.name.clone();
+                let canceled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = canceled.clone();
+                let result = crate::tv::pair(&d, move || {
+                    let (reply, answer) = tokio::sync::oneshot::channel();
+                    let _ = tx.try_send(Event::PairCode(name.clone(), reply));
+                    let flag = flag.clone();
+                    async move {
+                        let code = answer.await.ok().flatten();
+                        flag.store(code.is_none(), std::sync::atomic::Ordering::Relaxed);
+                        code.unwrap_or_default()
+                    }
+                })
+                .await;
+                if !canceled.load(std::sync::atomic::Ordering::Relaxed) {
+                    result?;
+                    self.send(Event::Message(format!("Paired with {}", d.name)));
+                }
                 self.scan(false).await;
             }
             #[cfg(target_os = "macos")]
