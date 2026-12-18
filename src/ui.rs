@@ -413,22 +413,86 @@ impl View {
                         .aria_label("Password")
                         .disabled(self.working),
                 )
-                .child(caption(if cfg!(windows) {
-                    "Your email and password are saved only in Windows Credential Manager on this PC, so renewals never ask again. They’re never sent to Exia or stored anywhere else. Sign out to delete them."
-                } else {
-                    "Your email and password are saved only in this Mac’s Keychain, so renewals never ask again. They’re never sent to Exia or stored anywhere else. Sign out to delete them."
-                }))
                 .child(
-                    secondary("details", "Signing details")
-                        .small()
-                        .icon(IconName::Info)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.details = !v.details;
-                            cx.notify();
-                        })),
+                    row()
+                        .h(px(36.))
+                        .gap(px(10.))
+                        .child(Icon::new(IconName::Lock).with_size(px(17.)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(if cfg!(windows) {
+                                    "Saved only in this PC’s Credential Manager"
+                                } else {
+                                    "Saved only in this Mac’s Keychain"
+                                }),
+                        )
+                        .child(
+                            Button::new("details")
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Details")
+                                        .child(
+                                            Icon::new(if self.details {
+                                                IconName::ChevronUp
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .with_size(px(14.)),
+                                        ),
+                                )
+                                .rounded(px(16.))
+                                .h(px(32.))
+                                .pl(px(14.))
+                                .pr(px(10.))
+                                .bg(rgb(0x1c1c1c))
+                                .border_1()
+                                .border_color(rgb(0x2a2a2a))
+                                .tab_stop(true)
+                                .accessibility_label("Signing details")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.details = !v.details;
+                                    cx.notify();
+                                })),
+                        ),
                 );
             if self.details {
-                view=view.child(caption("Connect uses isideload and ani.iloader.app for authentication metadata. It registers your device and App IDs with Apple and may request a development certificate. Your sign-in and signing material stay in the system credential store. Renewal signs in again on its own and needs a reachable device."));
+                view = view.child(
+                    column()
+                        .rounded(px(18.))
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .px_4()
+                        .py_2()
+                        .child(fact(IconName::CloudOff, "Never sent to Exia"))
+                        .child(fact(IconName::LogOut, "Sign out deletes them"))
+                        .child(rule().my(px(6.)))
+                        .child(fact(
+                            IconName::Smartphone,
+                            "Apple registers this device and Exia’s App ID",
+                        ))
+                        .child(fact(
+                            IconName::ShieldCheck,
+                            "Apple may issue a development certificate",
+                        ))
+                        .child(rule().my(px(6.)))
+                        .child(fact(IconName::RefreshCw, "Renews itself with 3 days left"))
+                        .child(
+                            fact(IconName::Globe, "Signs in through isideload and ").child(
+                                div()
+                                    .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                                    .text_size(px(13.))
+                                    .child("ani.iloader.app"),
+                            ),
+                        ),
+                );
             }
         }
         view.child(
@@ -822,6 +886,15 @@ fn remaining(days: u64) -> String {
         1 => "1 day left".into(),
         _ => format!("{days} days left"),
     }
+}
+fn fact(icon: IconName, text: &'static str) -> Div {
+    row()
+        .min_h(px(32.))
+        .text_size(px(14.))
+        .line_height(px(19.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(Icon::new(icon).with_size(px(17.)).mr(px(12.)))
+        .child(text)
 }
 fn rule() -> Div {
     div().h(px(1.)).bg(rgb(LINE)).w_full()
