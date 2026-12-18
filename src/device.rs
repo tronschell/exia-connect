@@ -18,6 +18,7 @@ pub struct Device {
     pub os: String,
     pub ipad: bool,
     pub tv: bool,
+    pub link: Option<crate::tv::Link>,
 }
 impl Device {
     pub fn id(&self) -> &str {
@@ -35,7 +36,13 @@ impl Device {
             .context("Connect via USB.")?
             .to_provider(UsbmuxdAddr::default(), "Exia Connect"))
     }
+    pub fn pairing(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.pairing)
+    }
     pub async fn installed(&self, bundle: &str) -> Result<Option<(String, String)>> {
+        if self.link.is_some() {
+            return crate::tv::installed(self, bundle).await;
+        }
         #[cfg(target_os = "macos")]
         if self.handle.is_none() {
             let record = core_device(&[
@@ -116,6 +123,7 @@ async fn inspect(raw: UsbmuxdDevice) -> Result<Option<Device>> {
         os,
         ipad,
         tv,
+        link: None,
     }))
 }
 
@@ -125,12 +133,20 @@ pub async fn list() -> Result<Vec<Device>> {
     } else {
         "Connect by USB, then unlock your device and click Trust in Finder."
     };
-    let mut found = timeout(Duration::from_secs(4), async {
+    let usb = timeout(Duration::from_secs(4), async {
         UsbmuxdConnection::default().await?.get_devices().await
     })
-    .await
-    .context(service)?
-    .context(service)?;
+    .await;
+    #[cfg(not(target_os = "macos"))]
+    let network = crate::tv::list();
+    #[cfg(target_os = "macos")]
+    let network: Vec<Device> = vec![];
+    let mut found = match usb {
+        Ok(Ok(found)) => found,
+        _ if !network.is_empty() => vec![],
+        Ok(Err(e)) => return Err(e).context(service),
+        Err(e) => return Err(e).context(service),
+    };
     found.sort_by_key(|d| d.connection_type != Connection::Usb);
     let mut work = tokio::task::JoinSet::new();
     for d in found {
@@ -184,8 +200,14 @@ pub async fn list() -> Result<Vec<Device>> {
                     os: os.into(),
                     ipad,
                     tv,
+                    link: None,
                 });
             }
+        }
+    }
+    for d in network {
+        if !devices.iter().any(|v| v.id() == d.id()) {
+            devices.push(d);
         }
     }
     devices.sort_by_key(|d| (d.tv, d.ipad, d.id().to_owned(), !d.usb()));
@@ -227,6 +249,9 @@ fn core_device(args: &[&str]) -> Result<serde_json::Value> {
 }
 
 pub async fn transfer(device: &Device, app: &std::path::Path) -> Result<()> {
+    if device.link.is_some() {
+        return crate::tv::transfer(device, app).await;
+    }
     #[cfg(target_os = "macos")]
     if device.handle.is_none() {
         let status = std::process::Command::new("/usr/bin/xcrun")

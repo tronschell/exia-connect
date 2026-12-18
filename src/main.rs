@@ -9,6 +9,7 @@ mod release;
 mod service;
 mod setup;
 mod tray;
+mod tv;
 mod ui;
 
 use anyhow::Result;

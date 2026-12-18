@@ -2,7 +2,7 @@ use crate::{
     account::Challenge,
     device::Device,
     release::{Release, Transfer},
-    service::{self, Action, Config, Event, Row},
+    service::{self, Action, Config, Event, PairReply, Row},
 };
 use gpui_kit::{
     assets::IconName,
@@ -51,6 +51,8 @@ pub struct View {
     password: Entity<InputState>,
     code: Entity<InputState>,
     challenge: Option<(TwoFactorCallbackParams, Challenge)>,
+    pair: Option<(String, PairReply)>,
+    pin: Entity<InputState>,
     working: bool,
     progress: Option<(String, String, Option<Transfer>)>,
     error: Option<String>,
@@ -165,6 +167,8 @@ impl View {
             password: field(window, cx, "Password", true),
             code: field(window, cx, "Verification code", true),
             challenge: None,
+            pair: None,
+            pin: field(window, cx, "Code", false),
             working: false,
             progress: None,
             error: None,
@@ -202,6 +206,7 @@ impl View {
                 self.pending = None;
             }
             Event::Challenge(options, reply) => self.challenge = Some((options, reply)),
+            Event::PairCode(name, reply) => self.pair = Some((name, reply)),
             Event::Progress(id, text, n) => {
                 if self.needs_attention.as_ref() == Some(&id) {
                     self.needs_attention = None;
@@ -222,6 +227,7 @@ impl View {
                 self.working = false;
                 self.progress = None;
                 self.challenge = None;
+                self.pair = None;
             }
         }
         self.refresh_tray();
@@ -256,6 +262,37 @@ impl View {
         } else {
             self.submit(Action::Install(d, r), cx);
         }
+    }
+    fn send_code(&mut self, code: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(code) = &code
+            && (code.len() < 4 || !code.bytes().all(|v| v.is_ascii_digit()))
+        {
+            self.error = Some("Enter the code shown on your Apple TV.".into());
+            cx.notify();
+            return;
+        }
+        if let Some((_, reply)) = self.pair.take() {
+            let _ = reply.send(code);
+        }
+        self.pin = field(window, cx, "Code", false);
+        self.error = None;
+        cx.notify();
+    }
+    fn pair_panel(&self, cx: &mut Context<Self>) -> Div {
+        let name = self.pair.as_ref().map(|(n, _)| n.clone()).unwrap_or_default();
+        column()
+            .gap_4()
+            .child(title("Pair Apple TV"))
+            .child(caption(format!("Enter the code shown on {name}.")))
+            .child(Input::new(&self.pin).large().aria_label("Code"))
+            .child(primary("pair-code", "Pair").on_click(cx.listener(|v, _, w, cx| {
+                let code = v.pin.read(cx).value().trim().to_owned();
+                v.send_code(Some(code), w, cx)
+            })))
+            .child(
+                secondary("pair-cancel", "Cancel")
+                    .on_click(cx.listener(|v, _, w, cx| v.send_code(None, w, cx))),
+            )
     }
     fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.challenge.is_some() {
@@ -382,6 +419,9 @@ impl View {
         let d = &entry.device;
         let current = entry.installed.as_ref();
         let available = self.releases.for_device(d);
+        if d.pairing() {
+            return ("Pair", self.working, false, false, None);
+        }
         let mut blocked = self.working || available.is_none();
         let mut label = if available.is_none() {
             if d.tv && self.releases.tv_missing {
@@ -534,7 +574,15 @@ impl View {
             } else {
                 button = button.primary()
             }
-            if let Some(release) = available {
+            if d.pairing() {
+                let dest = d.clone();
+                button = button
+                    .tooltip("Pair with the code on your TV")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.submit(Action::Pair(dest.clone()), cx);
+                        v.pin.update(cx, |s, cx| s.focus(w, cx));
+                    }));
+            } else if let Some(release) = available {
                 let dest = d.clone();
                 button = button.tooltip(format!("{label} · Exia {}", release.label()));
                 let r = release.clone();
@@ -543,6 +591,7 @@ impl View {
                 );
             }
             let offered = available.filter(|_| matches!(label, "Install Exia" | "Update"));
+            let offered = offered.filter(|_| !d.pairing());
             if let Some(r) = offered {
                 button =
                     button.accessibility_label(format!("{label} on {} · {}", d.name, r.label()));
@@ -716,7 +765,7 @@ impl View {
                 })),
             );
         }
-        page=page.child(caption(if cfg!(windows){"Open Apple Devices, connect over USB, unlock your iPhone or iPad and tap Trust."}else{"Connect your iPhone or iPad over USB, unlock it and tap Trust. For Apple TV, pair in Xcode over the same network."}))
+        page=page.child(caption(if cfg!(windows){"Open Apple Devices, connect over USB, unlock your iPhone or iPad and tap Trust. For Apple TV, open Settings › Remotes and Devices › Remote App and Devices on the TV, on the same network, then choose Pair."}else{"Connect your iPhone or iPad over USB, unlock it and tap Trust. For Apple TV, pair in Xcode over the same network."}))
             .child(caption("Open Exia on the device. Enable Developer Mode and trust the signing account if prompted."))
             .child(caption("Connect checks for updates every 6 hours. Auto-renew runs with 3 days left while Connect is open, signed in and connected."))
             .child(secondary("back","Done").on_click(cx.listener(|v,_,_,cx|{v.options=false;cx.notify();})));
@@ -811,7 +860,7 @@ impl Render for View {
                     .child(img(self.icon.clone()).size_full()),
             )
             .child(div().flex_1().child(title("Exia Connect")));
-        if !self.account {
+        if !self.account && self.pair.is_none() {
             header = header.child(
                 secondary("collapse", "")
                     .small()
@@ -845,7 +894,9 @@ impl Render for View {
             .p_6()
             .gap_6()
             .child(header);
-        body = body.child(if self.account {
+        body = body.child(if self.pair.is_some() {
+            self.pair_panel(cx)
+        } else if self.account {
             self.account_panel(cx)
         } else if self.options {
             self.options(cx)
