@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <UserNotifications/UserNotifications.h>
 #include <errno.h>
 #include <malloc/malloc.h>
 #include <signal.h>
@@ -118,4 +119,67 @@ int connect_wait_exit(int pid, int ms) {
         usleep(100000);
     }
     return 0;
+}
+
+// Notices need the signed app bundle; a bare development binary has no notification identity.
+static int notify_state;
+static BOOL notify_ready(void) {
+    return NSBundle.mainBundle.bundleIdentifier != nil && [NSBundle.mainBundle.bundlePath hasSuffix:@".app"];
+}
+@interface ExiaNotices : NSObject <UNUserNotificationCenterDelegate>
+@end
+@implementation ExiaNotices
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))done {
+    dispatch_async(dispatch_get_main_queue(), ^{ connect_tray_request(1); });
+    done();
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
+    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+}
+@end
+static ExiaNotices *notices;
+static void notify_refresh(void) {
+    [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) {
+        int value = s.authorizationStatus == UNAuthorizationStatusDenied ? 2
+                  : s.authorizationStatus == UNAuthorizationStatusNotDetermined ? 0 : 1;
+        dispatch_async(dispatch_get_main_queue(), ^{ notify_state = value; });
+    }];
+}
+void connect_notify_setup(int ask) {
+    if (!notify_ready()) return;
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    if (!notices) {
+        notices = [ExiaNotices new];
+        center.delegate = notices;
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
+                                                        object:nil queue:nil
+                                                    usingBlock:^(NSNotification *n) { notify_refresh(); }];
+    }
+    if (ask) {
+        [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                              completionHandler:^(BOOL granted, NSError *error) { notify_refresh(); }];
+    } else {
+        notify_refresh();
+    }
+}
+int connect_notify_state(void) { return notify_ready() ? notify_state : 0; }
+void connect_notify(const char *title, const char *body) {
+    if (!notify_ready()) return;
+    NSString *heading = [NSString stringWithUTF8String:title];
+    NSString *text = [NSString stringWithUTF8String:body];
+    if (!heading || !text) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (NSApp.isActive && NSApp.keyWindow) return;
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = heading;
+        content.body = text;
+        content.sound = UNNotificationSound.defaultSound;
+        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString
+                                                                              content:content trigger:nil];
+        [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil];
+    });
 }

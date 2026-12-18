@@ -2,6 +2,7 @@ use crate::{
     account::{self, Account, Challenge},
     device::{self, Device},
     installer,
+    notice::Notices,
     release::{self, Platform, Release, Transfer},
 };
 use anyhow::{Context, Result, ensure};
@@ -124,6 +125,7 @@ struct Service {
     auto: bool,
     updating: Option<String>,
     update_failed: Arc<AtomicBool>,
+    notices: Notices,
 }
 
 // Only the user's preference goes into the settings file, never Apple credentials.
@@ -164,7 +166,9 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
                 plans: HashMap::new(),
                 updating: None,
                 update_failed: Arc::new(AtomicBool::new(false)),
+                notices: Notices::load(),
             };
+            svc.notices.started();
             match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(3)
                 .enable_all()
@@ -239,6 +243,11 @@ impl Service {
         if let Ok(release) = mac {
             self.current.mac = release;
         }
+        let available: Vec<&Release> = [self.current.ios.as_ref(), self.current.tv.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        self.notices.releases(&available);
         self.send(Event::Releases(self.current.clone(), ok));
     }
     // Download a newer Connect in the background. The window applies it once nothing is running.
@@ -279,6 +288,7 @@ impl Service {
         let mut rows = vec![];
         let mut warning = None;
         let mut due = vec![];
+        let mut renewing = vec![];
         match device::list().await {
             Ok(devices) => {
                 for d in devices {
@@ -311,6 +321,10 @@ impl Service {
                                         *v == r.version.version && *b == r.version.build
                                     }) {
                                         expires = Some(r.expires);
+                                        self.notices.record(&d, &r.version, r.expires);
+                                        if self.auto {
+                                            renewing.push(Notices::renewable_key(&d));
+                                        }
                                         if background
                                             && self.auto
                                             && plan.next_attempt.is_none_or(|t| Instant::now() >= t)
@@ -324,6 +338,7 @@ impl Service {
                                     } else {
                                         self.plans.remove(id);
                                         save(&bundle, &d, None);
+                                        self.notices.forget(&d);
                                     }
                                 }
                             }
@@ -341,16 +356,16 @@ impl Service {
             Err(e) => warning = Some(e.to_string()),
         }
         self.send(Event::Devices(rows, warning));
+        self.notices
+            .due(&renewing, self.auto && self.signer.is_some());
         for (d, r) in due {
             if let Err(e) = self.install(&d, &r.version, Some(r.expires)).await {
                 if let Some(plan) = self.plans.get_mut(d.id()) {
                     plan.next_attempt = Some(Instant::now() + Duration::from_secs(3600));
                 }
-                self.send(Event::Failed(format!(
-                    "{} couldn’t renew. {}",
-                    d.name,
-                    crate::friendly::message(&e)
-                )));
+                let reason = crate::friendly::message(&e);
+                self.notices.failed(&d, &reason);
+                self.send(Event::Failed(format!("{} couldn’t renew. {reason}", d.name)));
             }
             self.send(Event::Done);
         }
@@ -447,6 +462,7 @@ impl Service {
             expires,
         };
         let persisted = save(&signer.bundle(), d, Some(&receipt));
+        self.notices.record(d, r, expires);
         self.plans.insert(
             d.id.clone(),
             Plan {

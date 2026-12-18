@@ -28,6 +28,7 @@ fn main() {
                 .compile("connect_tray");
             println!("cargo:rustc-link-lib=framework=AppKit");
             println!("cargo:rustc-link-lib=framework=QuartzCore");
+            println!("cargo:rustc-link-lib=framework=UserNotifications");
             println!("cargo:rerun-if-env-changed=CONNECT_ICONSET");
             if let Some(folder) = env::var_os("CONNECT_ICONSET") {
                 let folder = PathBuf::from(folder);
@@ -43,7 +44,7 @@ fn main() {
         "windows" => {
             println!("cargo:rerun-if-changed=native/tray.c");
             cc.file("native/tray.c").compile("connect_tray");
-            for lib in ["shell32", "user32", "gdi32", "comctl32", "ole32", "uuid"] {
+            for lib in ["shell32", "user32", "gdi32", "comctl32", "ole32", "uuid", "advapi32"] {
                 println!("cargo:rustc-link-lib={lib}");
             }
             #[cfg(windows)]

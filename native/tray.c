@@ -9,6 +9,7 @@
 #include <shobjidl.h>
 
 #define EXIA_TRAY_MSG (WM_APP + 0x375)
+#define EXIA_NOTIFY_MSG (WM_APP + 0x376)
 static UINT taskbar_created;
 static NOTIFYICONDATAW icon;
 static BOOL busy, added;
@@ -68,7 +69,29 @@ static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         added=Shell_NotifyIconW(NIM_ADD,&icon);
         if (!added) connect_tray_request(1);
         return 0;
+    } else if (msg == EXIA_NOTIFY_MSG) {
+        NOTIFYICONDATAW *note = (NOTIFYICONDATAW *)lp;
+        HWND front = GetForegroundWindow();
+        DWORD owner = 0;
+        if (front) GetWindowThreadProcessId(front, &owner);
+        if (added && owner != GetCurrentProcessId()) {
+            static HICON large;
+            if (!large) LoadIconMetric(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), LIM_LARGE, &large);
+            note->cbSize = sizeof(*note);
+            note->hWnd = w;
+            note->uID = icon.uID;
+            note->uFlags = NIF_INFO;
+            note->dwInfoFlags = NIIF_RESPECT_QUIET_TIME | (large ? NIIF_USER | NIIF_LARGE_ICON : NIIF_NONE);
+            note->hBalloonIcon = large;
+            Shell_NotifyIconW(NIM_MODIFY, note);
+        }
+        HeapFree(GetProcessHeap(), 0, note);
+        return 0;
     } else if (msg == EXIA_TRAY_MSG) {
+        if (lp == NIN_BALLOONUSERCLICK) {
+            connect_tray_request(1);
+            return 0;
+        }
         if (lp == WM_LBUTTONUP || lp == NIN_SELECT || lp == NIN_KEYSELECT || lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
             POINT p;
             NOTIFYICONIDENTIFIER item = {0};
@@ -197,4 +220,24 @@ int connect_wait_exit(unsigned long pid, unsigned long ms) {
     DWORD result=WaitForSingleObject(process,(DWORD)ms);
     CloseHandle(process);
     return result==WAIT_OBJECT_0;
+}
+
+// Balloon notices come from the tray icon: no app identity, extra process or COM toast server.
+void connect_notify_setup(int ask) {(void)ask;}
+int connect_notify_state(void) {
+    DWORD value = 1, size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications",
+                     L"ToastEnabled", RRF_RT_REG_DWORD, NULL, &value, &size) == ERROR_SUCCESS && value == 0)
+        return 2;
+    return 1;
+}
+void connect_notify(const char *title, const char *body) {
+    if (!added || !tray_window) return;
+    NOTIFYICONDATAW *note = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*note));
+    if (!note) return;
+    if (!MultiByteToWideChar(CP_UTF8, 0, title, -1, note->szInfoTitle, ARRAYSIZE(note->szInfoTitle)))
+        note->szInfoTitle[ARRAYSIZE(note->szInfoTitle) - 1] = 0;
+    if (!MultiByteToWideChar(CP_UTF8, 0, body, -1, note->szInfo, ARRAYSIZE(note->szInfo)))
+        note->szInfo[ARRAYSIZE(note->szInfo) - 1] = 0;
+    if (!PostMessageW(tray_window, EXIA_NOTIFY_MSG, 0, (LPARAM)note)) HeapFree(GetProcessHeap(), 0, note);
 }
