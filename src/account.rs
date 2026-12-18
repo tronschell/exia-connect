@@ -17,6 +17,7 @@ use isideload::{
     util::{
         callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
         keyring_storage::KeyringStorage,
+        storage::SideloadingStorage,
     },
 };
 use std::{path::Path, time::SystemTime};
@@ -32,6 +33,57 @@ pub type Challenge = tokio::sync::oneshot::Sender<TwoFactorCallbackResponse>;
 const STORE: &str = "com.projectexia.connect.signing";
 fn keyring() -> Box<KeyringStorage> {
     Box::new(KeyringStorage::new(STORE.into()))
+}
+
+const SIGN_IN: &str = "com.projectexia.connect.account";
+const SIGN_IN_KEY: &str = "apple-account";
+#[derive(serde::Serialize)]
+struct SignInRef<'a> {
+    email: &'a str,
+    password: &'a str,
+    team: Option<&'a str>,
+}
+#[derive(serde::Deserialize)]
+struct SignInData {
+    email: String,
+    password: String,
+    team: Option<String>,
+}
+pub struct SavedSignIn {
+    pub email: String,
+    pub password: Zeroizing<String>,
+    pub team: Option<String>,
+}
+pub fn saved_sign_in() -> Option<SavedSignIn> {
+    let data = Zeroizing::new(
+        KeyringStorage::new(SIGN_IN.into())
+            .retrieve(SIGN_IN_KEY)
+            .ok()??,
+    );
+    let v: SignInData = serde_json::from_str(&data).ok()?;
+    Some(SavedSignIn {
+        email: v.email,
+        password: Zeroizing::new(v.password),
+        team: v.team,
+    })
+}
+pub fn save_sign_in(email: &str, password: &str, team: Option<&str>) -> bool {
+    serde_json::to_string(&SignInRef {
+        email,
+        password,
+        team,
+    })
+    .map(Zeroizing::new)
+    .is_ok_and(|v| {
+        KeyringStorage::new(SIGN_IN.into())
+            .store(SIGN_IN_KEY, &v)
+            .is_ok()
+    })
+}
+pub fn forget_sign_in() -> bool {
+    KeyringStorage::new(SIGN_IN.into())
+        .delete(SIGN_IN_KEY)
+        .is_ok()
 }
 
 impl Account {
@@ -87,6 +139,24 @@ impl Account {
                 )
             })
             .collect()
+    }
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+    pub fn team_id(&self) -> &str {
+        &self.teams[self.index].team_id
+    }
+    pub fn team_index(&self) -> usize {
+        self.index
+    }
+    pub fn select_team(&mut self, id: &str) -> bool {
+        match self.teams.iter().position(|t| t.team_id == id) {
+            Some(i) => {
+                self.index = i;
+                true
+            }
+            None => false,
+        }
     }
     pub fn select(&mut self, i: usize) -> Result<()> {
         ensure!(i < self.teams.len(), "Choose an available signing team.");

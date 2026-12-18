@@ -11,6 +11,7 @@ mod setup;
 mod tray;
 mod tv;
 mod ui;
+mod update;
 
 use anyhow::Result;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -23,6 +24,14 @@ fn main() -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let setup = setup::requested();
+    let mut failed_update = None;
+    if setup && let Some(request) = setup::update_request() {
+        match setup::apply_update(&request) {
+            Ok(()) => return Ok(()),
+            Err(e) => failed_update = Some(friendly::message(&e)),
+        }
+    }
+    let hidden = !setup && std::env::args().any(|a| a == "--hidden");
     if !setup {
         isideload::init().map_err(|_| anyhow::anyhow!("Could not initialize device support."))?;
     }
@@ -66,7 +75,7 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             match gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| setup::Setup::new(window, cx))
+                cx.new(|cx| setup::Setup::new(window, cx, failed_update))
             }) {
                 Ok(_) => cx.activate(true),
                 Err(e) => {
@@ -88,6 +97,8 @@ fn main() -> Result<()> {
                 title: Some("Exia Connect".into()),
                 ..Default::default()
             }),
+            show: !hidden,
+            focus: !hidden,
             ..Default::default()
         };
         let result = gpui_kit::open_window(options, cx, |window, cx| {
@@ -96,7 +107,7 @@ fn main() -> Result<()> {
         if let Err(e) = result {
             eprintln!("Unable to open Exia Connect. {e}");
             cx.quit();
-        } else {
+        } else if !hidden {
             cx.activate(true);
         }
     });

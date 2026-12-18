@@ -1,5 +1,5 @@
 use crate::{
-    account::{Account, Challenge},
+    account::{self, Account, Challenge},
     device::{self, Device},
     installer,
     release::{self, Platform, Release, Transfer},
@@ -13,6 +13,10 @@ use isideload::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 use zeroize::Zeroizing;
@@ -44,6 +48,7 @@ pub struct Row {
 }
 pub enum Action {
     Check,
+    Restore,
     Login(String, Zeroizing<String>, Option<(Device, Release)>),
     SignOut,
     Team(usize),
@@ -56,13 +61,15 @@ pub enum Action {
 pub enum Event {
     Devices(Vec<Row>, Option<String>),
     Releases(Config, bool),
-    Signing(Vec<String>, usize),
+    Signing(Vec<String>, usize, bool),
     Challenge(TwoFactorCallbackParams, Challenge),
     PairCode(String, PairReply),
     Progress(String, String, Option<Transfer>),
     Message(String),
     Failed(String),
     Done,
+    UpdateReady(crate::update::Staged),
+    UpdateFailed(String, String),
 }
 
 // The key is a digest of the original target, never an Apple login or a password.
@@ -79,6 +86,7 @@ struct Plan {
 pub type PairReply = tokio::sync::oneshot::Sender<Option<String>>;
 const THREE_DAYS: Duration = Duration::from_secs(3 * 86400);
 const POLL: Duration = Duration::from_secs(6 * 3600);
+const FRESH: Duration = Duration::from_secs(15 * 60);
 const RENEWAL_STORE: &str = "com.projectexia.connect.renewals";
 
 fn receipt_key(bundle: &str, d: &Device) -> String {
@@ -108,10 +116,14 @@ fn save(bundle: &str, d: &Device, r: Option<&Receipt>) -> bool {
 struct Service {
     out: Sender<Event>,
     signer: Option<Account>,
+    signed_at: Option<Instant>,
+    retry_restore: Option<(u64, Instant)>,
     current: Config,
     last_check: Option<Instant>,
     plans: HashMap<String, Plan>,
     auto: bool,
+    updating: Option<String>,
+    update_failed: Arc<AtomicBool>,
 }
 
 // Only the user's preference goes into the settings file, never Apple credentials.
@@ -144,10 +156,14 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
             let mut svc = Service {
                 auto,
                 signer: None,
+                signed_at: None,
+                retry_restore: None,
                 out,
                 current: Config::default(),
                 last_check: None,
                 plans: HashMap::new(),
+                updating: None,
+                update_failed: Arc::new(AtomicBool::new(false)),
             };
             match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(3)
@@ -183,6 +199,10 @@ impl Service {
                 _=timer.tick()=>{
                     let retry=if self.current.ios.is_none(){Duration::from_secs(300)}else{POLL};
                     if self.last_check.is_none_or(|t|t.elapsed()>=retry) {self.check().await;}
+                    if self.signer.is_none() && self.retry_restore.is_some_and(|(_, t)| Instant::now() >= t) {
+                        if let Err(e) = self.restore().await {self.send(Event::Failed(crate::friendly::message(&e)));}
+                        self.send(Event::Done);
+                    }
                     self.scan(true).await;
                 }
             }
@@ -202,7 +222,7 @@ impl Service {
             release::connect_update()
         );
         if let Ok(update) = desktop {
-            self.current.desktop = update;
+            self.update_connect(update);
         }
         self.last_check = Some(Instant::now());
         let ok = matches!(ios, Ok(Some(_)));
@@ -220,6 +240,40 @@ impl Service {
             self.current.mac = release;
         }
         self.send(Event::Releases(self.current.clone(), ok));
+    }
+    // Download a newer Connect in the background. The window applies it once nothing is running.
+    fn update_connect(&mut self, update: Option<release::ConnectUpdate>) {
+        if self.update_failed.swap(false, Ordering::SeqCst) {
+            self.updating = None;
+        }
+        self.current.desktop = None;
+        let Some(u) = update else {
+            if self.updating.is_none() {
+                crate::update::clean();
+            }
+            return;
+        };
+        if !crate::setup::running_managed() {
+            self.current.desktop = Some((u.version, u.url));
+            return;
+        }
+        if self.updating.as_deref() == Some(u.version.as_str()) {
+            return;
+        }
+        self.updating = Some(u.version.clone());
+        let out = self.out.clone();
+        let failed = self.update_failed.clone();
+        tokio::spawn(async move {
+            match crate::update::download(&u).await {
+                Ok(staged) => {
+                    let _ = out.try_send(Event::UpdateReady(staged));
+                }
+                Err(_) => {
+                    failed.store(true, Ordering::SeqCst);
+                    let _ = out.try_send(Event::UpdateFailed(u.version, u.url));
+                }
+            }
+        });
     }
     async fn scan(&mut self, background: bool) {
         let mut rows = vec![];
@@ -301,6 +355,76 @@ impl Service {
             self.send(Event::Done);
         }
     }
+    async fn login(&self, email: String, password: Zeroizing<String>) -> Result<Account> {
+        let tx = self.out.clone();
+        tokio::time::timeout(
+            Duration::from_secs(240),
+            Account::login(email, password, move |options, reply| {
+                let _ = tx.try_send(Event::Challenge(options, reply));
+            }),
+        )
+        .await
+        .context("Sign-in timed out.")?
+    }
+    async fn sign_in(
+        &mut self,
+        email: String,
+        password: Zeroizing<String>,
+        team: Option<String>,
+    ) -> Result<bool> {
+        let mut account = self.login(email.clone(), password.clone()).await?;
+        let kept = team.as_deref().is_some_and(|id| account.select_team(id));
+        let teams = account.teams();
+        let choose = teams.len() > 1 && !kept;
+        if !account::save_sign_in(&email, &password, Some(account.team_id())) {
+            self.send(Event::Message(
+                "Signed in for this session only. Your system credential store is unavailable."
+                    .into(),
+            ));
+        }
+        self.send(Event::Signing(teams, account.team_index(), choose));
+        self.signer = Some(account);
+        self.signed_at = Some(Instant::now());
+        self.retry_restore = None;
+        self.plans.clear();
+        self.scan(false).await;
+        Ok(choose)
+    }
+    async fn restore(&mut self) -> Result<()> {
+        let Some(saved) = account::saved_sign_in() else {
+            self.retry_restore = None;
+            return Ok(());
+        };
+        if let Err(e) = self.sign_in(saved.email, saved.password, saved.team).await {
+            let tries = self.retry_restore.map_or(1, |(n, _)| n + 1);
+            self.retry_restore =
+                (tries < 4).then(|| (tries, Instant::now() + Duration::from_secs(900 * tries)));
+            return Err(e);
+        }
+        Ok(())
+    }
+    // Apple's developer session expires, so renewals start from a fresh sign-in.
+    async fn freshen(&mut self, d: &Device) {
+        if self.signed_at.is_some_and(|t| t.elapsed() < FRESH) {
+            return;
+        }
+        let Some(current) = self.signer.as_ref() else {
+            return;
+        };
+        let Some(saved) =
+            account::saved_sign_in().filter(|s| s.email.eq_ignore_ascii_case(current.email()))
+        else {
+            return;
+        };
+        let team = current.team_id().to_owned();
+        self.send(Event::Progress(d.id.clone(), "Signing in…".into(), None));
+        if let Ok(mut account) = self.login(saved.email, saved.password).await
+            && account.select_team(&team)
+        {
+            self.signer = Some(account);
+            self.signed_at = Some(Instant::now());
+        }
+    }
     async fn install(
         &mut self,
         d: &Device,
@@ -311,6 +435,7 @@ impl Service {
             renewing.is_some() || self.current.for_device(d) == Some(r),
             "Release changed. Check again."
         );
+        self.freshen(d).await;
         let signer = self.signer.as_mut().context("Sign in to continue.")?;
         let out = self.out.clone();
         let expires = installer::install(d, r, signer, renewing, |title, transfer| {
@@ -342,23 +467,13 @@ impl Service {
                 self.check().await;
                 self.scan(false).await;
             }
+            Action::Restore => self.restore().await?,
             Action::Login(email, password, pending) => {
-                let tx = self.out.clone();
-                let account = tokio::time::timeout(
-                    Duration::from_secs(240),
-                    Account::login(email, password, move |options, reply| {
-                        let _ = tx.try_send(Event::Challenge(options, reply));
-                    }),
-                )
-                .await
-                .context("Sign-in timed out.")??;
-                let teams = account.teams();
-                let single = teams.len() == 1;
-                self.send(Event::Signing(teams, 0));
-                self.signer = Some(account);
-                self.plans.clear();
-                self.scan(false).await;
-                if single && let Some((d, r)) = pending {
+                let team = account::saved_sign_in()
+                    .filter(|s| s.email.eq_ignore_ascii_case(&email))
+                    .and_then(|s| s.team);
+                let choose = self.sign_in(email, password, team).await?;
+                if !choose && let Some((d, r)) = pending {
                     let bundle = self.signer.as_ref().unwrap().bundle();
                     // The first click authorizes only a new install, never a silent app update.
                     if d.installed(&bundle).await?.is_none() {
@@ -369,16 +484,31 @@ impl Service {
             }
             Action::SignOut => {
                 self.signer = None;
+                self.signed_at = None;
+                self.retry_restore = None;
                 self.plans.clear();
-                self.send(Event::Signing(vec![], 0));
+                self.send(Event::Signing(vec![], 0, false));
                 self.scan(false).await;
+                ensure!(
+                    account::forget_sign_in(),
+                    "Signed out. Unlock your system credential store to delete the saved sign-in."
+                );
             }
             Action::Team(i) => {
                 if let Some(account) = &mut self.signer {
                     account.select(i)?;
+                    if let Some(saved) = account::saved_sign_in()
+                        .filter(|s| s.email.eq_ignore_ascii_case(account.email()))
+                    {
+                        account::save_sign_in(
+                            &saved.email,
+                            &saved.password,
+                            Some(account.team_id()),
+                        );
+                    }
                     let teams = account.teams();
                     self.plans.clear();
-                    self.send(Event::Signing(teams, i));
+                    self.send(Event::Signing(teams, i, false));
                     self.scan(false).await;
                 }
             }

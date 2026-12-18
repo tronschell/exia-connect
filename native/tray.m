@@ -1,4 +1,7 @@
 #import <AppKit/AppKit.h>
+#include <errno.h>
+#include <signal.h>
+#include <unistd.h>
 
 // AppKit receives only display names and status text on the GPUI main thread.
 @interface ExiaStatus : NSObject <NSMenuDelegate>
@@ -100,3 +103,11 @@ void connect_tray_reveal(void) {
 }
 void connect_tray_busy(int busy) { status.busy = busy != 0; }
 void connect_tray_show(void) { [status show]; }
+int connect_tray_visible(void) { return status.window && status.window.visible && !status.window.miniaturized; }
+int connect_wait_exit(int pid, int ms) {
+    for (int waited = 0; waited <= ms; waited += 100) {
+        if (kill(pid, 0) != 0 && errno == ESRCH) return 1;
+        usleep(100000);
+    }
+    return 0;
+}

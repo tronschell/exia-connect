@@ -9,7 +9,7 @@ use gpui_kit::{
     component::{
         Disableable, Icon, Sizable,
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         switch::Switch,
     },
     prelude::*,
@@ -59,6 +59,9 @@ pub struct View {
     warning: Option<String>,
     message: Option<String>,
     auto: bool,
+    ready: Option<crate::update::Staged>,
+    update_fallback: Option<(String, String)>,
+    _inputs: Vec<Subscription>,
 }
 
 fn column() -> Div {
@@ -119,8 +122,12 @@ fn field(
 impl View {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let auto = service::auto_preference();
+        let remembered = crate::account::saved_sign_in().map(|s| s.email);
         let (send, events) = service::start(auto);
         let tray = crate::tray::start(window);
+        if !tray {
+            window.activate_window();
+        }
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             if tray && crate::tray::hide() {
@@ -134,6 +141,7 @@ impl View {
                 if this
                     .update(cx, |v, cx| {
                         v.receive(event);
+                        v.apply_update(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -142,7 +150,35 @@ impl View {
                 }
             }
         });
-        Self {
+        let email = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Apple Account email")
+                .default_value(remembered.clone().unwrap_or_default())
+        });
+        let password = field(window, cx, "Password", true);
+        let code = field(window, cx, "Verification code", true);
+        let inputs = vec![
+            cx.subscribe_in(&email, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    if v.password.read(cx).value().is_empty() {
+                        v.password.update(cx, |s, cx| s.focus(w, cx));
+                    } else {
+                        v.sign_in(w, cx);
+                    }
+                }
+            }),
+            cx.subscribe_in(&password, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    v.sign_in(w, cx);
+                }
+            }),
+            cx.subscribe_in(&code, window, |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    v.sign_in(w, cx);
+                }
+            }),
+        ];
+        let mut view = Self {
             send,
             _listener: listener,
             icon: Arc::new(Image::from_bytes(
@@ -163,9 +199,9 @@ impl View {
             account: false,
             teams: vec![],
             team: 0,
-            email: field(window, cx, "Apple Account email", false),
-            password: field(window, cx, "Password", true),
-            code: field(window, cx, "Verification code", true),
+            email,
+            password,
+            code,
             challenge: None,
             pair: None,
             pin: field(window, cx, "Code", false),
@@ -175,7 +211,14 @@ impl View {
             warning: None,
             message: None,
             auto,
+            ready: None,
+            update_fallback: None,
+            _inputs: inputs,
+        };
+        if remembered.is_some() {
+            view.working = view.send.try_send(Action::Restore).is_ok();
         }
+        view
     }
     fn receive(&mut self, event: Event) {
         match event {
@@ -194,18 +237,21 @@ impl View {
                     self.last_check = Some(Instant::now());
                 }
             }
-            Event::Signing(teams, index) => {
+            Event::Signing(teams, index, choose) => {
                 self.disconnected.clear();
                 self.rows.clear();
                 self.needs_attention = None;
                 self.account = false;
-                let teams_len = teams.len();
                 self.teams = teams;
                 self.team = index;
-                self.options = teams_len > 1;
+                self.options = choose;
                 self.pending = None;
             }
-            Event::Challenge(options, reply) => self.challenge = Some((options, reply)),
+            Event::Challenge(options, reply) => {
+                self.account = true;
+                self.options = false;
+                self.challenge = Some((options, reply));
+            }
             Event::PairCode(name, reply) => self.pair = Some((name, reply)),
             Event::Progress(id, text, n) => {
                 if self.needs_attention.as_ref() == Some(&id) {
@@ -229,8 +275,37 @@ impl View {
                 self.challenge = None;
                 self.pair = None;
             }
+            Event::UpdateReady(staged) => {
+                self.update_fallback = None;
+                self.ready = Some(staged);
+            }
+            Event::UpdateFailed(version, url) => self.update_fallback = Some((version, url)),
         }
         self.refresh_tray();
+    }
+    // Replace Connect only between tasks, never during an install, a renewal or a sign-in.
+    fn apply_update(&mut self, cx: &mut Context<Self>) {
+        if self.working
+            || self.progress.is_some()
+            || self.account
+            || self.pending.is_some()
+            || self.challenge.is_some()
+        {
+            return;
+        }
+        let Some(staged) = self.ready.take() else {
+            return;
+        };
+        match crate::update::launch(&staged, !crate::tray::visible()) {
+            Ok(()) => cx.quit(),
+            Err(_) => {
+                let url = format!(
+                    "https://github.com/tronschell/exia-connect/releases/tag/v{}",
+                    staged.version
+                );
+                self.update_fallback = Some((staged.version, url));
+            }
+        }
     }
     fn submit(&mut self, action: Action, cx: &mut Context<Self>) {
         if self.working {
@@ -302,7 +377,7 @@ impl View {
                 cx.notify();
                 return;
             }
-            self.code = field(window, cx, "Verification code", true);
+            self.code.update(cx, |s, cx| s.set_value("", window, cx));
             self.answer(Reply::SubmitCode(code), cx);
         } else {
             let email = self.email.read(cx).value().trim().to_owned();
@@ -312,7 +387,10 @@ impl View {
                 cx.notify();
                 return;
             }
-            self.password = field(window, cx, "Password", true);
+            if self.working {
+                return;
+            }
+            self.password.update(cx, |s, cx| s.set_value("", window, cx));
             self.submit(Action::Login(email, password, self.pending.clone()), cx);
         }
     }
@@ -373,16 +451,85 @@ impl View {
                         .disabled(self.working),
                 )
                 .child(
-                    secondary("details", "Signing details")
-                        .small()
-                        .icon(IconName::Info)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.details = !v.details;
-                            cx.notify();
-                        })),
+                    row()
+                        .h(px(36.))
+                        .gap(px(10.))
+                        .child(Icon::new(IconName::Lock).with_size(px(17.)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(if cfg!(windows) {
+                                    "Saved only in this PC’s Credential Manager"
+                                } else {
+                                    "Saved only in this Mac’s Keychain"
+                                }),
+                        )
+                        .child(
+                            Button::new("details")
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Details")
+                                        .child(
+                                            Icon::new(if self.details {
+                                                IconName::ChevronUp
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .with_size(px(14.)),
+                                        ),
+                                )
+                                .rounded(px(16.))
+                                .h(px(32.))
+                                .pl(px(14.))
+                                .pr(px(10.))
+                                .bg(rgb(0x1c1c1c))
+                                .border_1()
+                                .border_color(rgb(0x2a2a2a))
+                                .tab_stop(true)
+                                .accessibility_label("Signing details")
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.details = !v.details;
+                                    cx.notify();
+                                })),
+                        ),
                 );
             if self.details {
-                view=view.child(caption("Connect uses isideload and ani.iloader.app for authentication metadata. It registers your device and App IDs with Apple and may request a development certificate. It saves signing material in the system credential store and doesn’t save your password. Renewal needs an active session and a reachable device."));
+                view = view.child(
+                    column()
+                        .rounded(px(18.))
+                        .bg(rgb(PANEL))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .px_4()
+                        .py_2()
+                        .child(fact(IconName::CloudOff, "Never sent to Exia"))
+                        .child(fact(IconName::LogOut, "Sign out deletes them"))
+                        .child(rule().my(px(6.)))
+                        .child(fact(
+                            IconName::Smartphone,
+                            "Apple registers this device and Exia’s App ID",
+                        ))
+                        .child(fact(
+                            IconName::ShieldCheck,
+                            "Apple may issue a development certificate",
+                        ))
+                        .child(rule().my(px(6.)))
+                        .child(fact(IconName::RefreshCw, "Renews itself with 3 days left"))
+                        .child(
+                            fact(IconName::Globe, "Signs in through isideload and ").child(
+                                div()
+                                    .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
+                                    .text_size(px(13.))
+                                    .child("ani.iloader.app"),
+                            ),
+                        ),
+                );
             }
         }
         view.child(
@@ -405,8 +552,8 @@ impl View {
             secondary("back", "Cancel")
                 .disabled(self.working && !verifying)
                 .on_click(cx.listener(|v, _, window, cx| {
-                    v.password = field(window, cx, "Password", true);
-                    v.code = field(window, cx, "Verification code", true);
+                    v.password.update(cx, |s, cx| s.set_value("", window, cx));
+                    v.code.update(cx, |s, cx| s.set_value("", window, cx));
                     v.answer(Reply::Abort, cx);
                     v.account = false;
                     v.pending = None;
@@ -713,7 +860,12 @@ impl View {
                 ),
         );
         let mut panel = column().gap_4().child(group).child(foot);
-        if let Some((version, url)) = &self.releases.desktop {
+        if let Some((version, url)) = self
+            .releases
+            .desktop
+            .as_ref()
+            .or(self.update_fallback.as_ref())
+        {
             let url = url.clone();
             panel = panel.child(
                 Button::new("desktop-update")
@@ -765,7 +917,7 @@ impl View {
         }
         page=page.child(caption(if cfg!(windows){"Open Apple Devices, connect over USB, unlock your iPhone or iPad and tap Trust. For Apple TV, open Settings › Remotes and Devices › Remote App and Devices on the TV, on the same network, then choose Pair."}else{"Connect your iPhone or iPad over USB, unlock it and tap Trust. For Apple TV, pair in Xcode over the same network."}))
             .child(caption("Open Exia on the device. Enable Developer Mode and trust the signing account if prompted."))
-            .child(caption("Connect checks for updates every 6 hours. Auto-renew runs with 3 days left while Connect is open, signed in and connected."))
+            .child(caption("Connect checks for updates every 6 hours. Auto-renew runs with 3 days left while Connect is open and your device is connected."))
             .child(secondary("back","Done").on_click(cx.listener(|v,_,_,cx|{v.options=false;cx.notify();})));
         page.child(
             secondary("quit", "Quit Exia Connect")
@@ -781,6 +933,15 @@ fn remaining(days: u64) -> String {
         1 => "1 day left".into(),
         _ => format!("{days} days left"),
     }
+}
+fn fact(icon: IconName, text: &'static str) -> Div {
+    row()
+        .min_h(px(32.))
+        .text_size(px(14.))
+        .line_height(px(19.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(Icon::new(icon).with_size(px(17.)).mr(px(12.)))
+        .child(text)
 }
 fn rule() -> Div {
     div().h(px(1.)).bg(rgb(LINE)).w_full()
