@@ -1196,6 +1196,8 @@ pub fn launch(hidden: bool, cx: &mut App) {
     }
     if !hidden || !tray {
         show(cx);
+    } else {
+        settle_later(cx, 20);
     }
 }
 
@@ -1213,6 +1215,12 @@ pub fn show(cx: &mut App) {
             .is_ok()
     {
         return;
+    }
+    // Windows keeps the GPU released while Connect sits in the tray.
+    #[cfg(windows)]
+    if cx.graphical_environment().is_none() {
+        cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()))
+            .detach();
     }
     let bounds = bounds.unwrap_or_else(|| {
         WindowBounds::Windowed(Bounds::centered(None, size(px(524.), px(494.)), cx))
@@ -1250,11 +1258,26 @@ fn retire(window: &mut Window, cx: &mut App) {
     let shell = cx.global_mut::<Shell>();
     shell.bounds = Some(window.window_bounds());
     shell.window = None;
+    settle_later(cx, 2);
+}
+
+// Once the window is gone and Connect waits in the tray: release the GPU on
+// Windows and hand freed memory back to the system.
+fn settle_later(cx: &mut App, seconds: u64) {
     cx.spawn(async move |cx| {
         cx.background_executor()
-            .timer(std::time::Duration::from_secs(2))
+            .timer(std::time::Duration::from_secs(seconds))
             .await;
-        let _ = cx.update(|_| crate::tray::release_memory());
+        let _ = cx.update(|cx| {
+            if cx.try_global::<Shell>().is_none_or(|s| s.window.is_some()) {
+                return;
+            }
+            #[cfg(windows)]
+            if cx.graphical_environment().is_some() {
+                cx.request_windowing(WindowingRequest::Headless).detach();
+            }
+            crate::tray::release_memory();
+        });
     })
     .detach();
 }

@@ -48,6 +48,13 @@ fn main() -> Result<()> {
         } else {
             QuitMode::Explicit
         });
+    // A hidden Windows launch starts without the GPU. Opening the window attaches it.
+    #[cfg(windows)]
+    let application = if hidden {
+        application.with_windowing(gpui_kit::WindowingRequest::Headless)
+    } else {
+        application
+    };
     #[cfg(target_os = "macos")]
     application.on_reopen(ui::show);
     application.run(move |cx: &mut App| {
