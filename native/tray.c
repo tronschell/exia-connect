@@ -130,7 +130,7 @@ int connect_tray_start(void) {
     icon.uID=1;
     icon.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
     icon.uCallbackMessage=EXIA_TRAY_MSG;
-    icon.hIcon=LoadIconW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(101));
+    icon.hIcon=LoadIconW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(1));
     lstrcpynW(icon.szTip,L"Exia Connect",ARRAYSIZE(icon.szTip));
     added=icon.hIcon && Shell_NotifyIconW(NIM_ADD,&icon);
     if (!added) {
@@ -154,6 +154,7 @@ void connect_window_front(void *handle) {
     ShowWindow(w, IsIconic(w) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(w);
 }
+void connect_window_lean(void *handle) {(void)handle;}
 int connect_window_visible(void *handle) {
     HWND w=(HWND)handle;
     return IsWindowVisible(w) && !IsIconic(w);

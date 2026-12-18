@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include <errno.h>
 #include <malloc/malloc.h>
 #include <signal.h>
@@ -99,6 +100,11 @@ void connect_window_front(void *view) {
     [NSApp activateIgnoringOtherApps:YES];
     [window deminiaturize:nil];
     [window makeKeyAndOrderFront:nil];
+}
+// Connect draws a still list, so two drawables keep up and save a full-size buffer.
+void connect_window_lean(void *view) {
+    CALayer *layer = [(__bridge NSView *)view layer];
+    if ([layer isKindOfClass:CAMetalLayer.class]) ((CAMetalLayer *)layer).maximumDrawableCount = 2;
 }
 int connect_window_visible(void *view) {
     NSWindow *window = [(__bridge NSView *)view window];

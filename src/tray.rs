@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn connect_tray_busy(busy: i32);
     fn connect_window_front(handle: *mut c_void);
     fn connect_window_visible(handle: *mut c_void) -> i32;
+    fn connect_window_lean(handle: *mut c_void);
     fn connect_release_memory();
     fn connect_wait_exit(pid: u32, ms: u32) -> i32;
 }
@@ -62,6 +63,11 @@ pub fn reveal() {
 pub fn front(window: &Window) {
     if let Some(handle) = native(window) {
         unsafe { connect_window_front(handle) }
+    }
+}
+pub fn lean(window: &Window) {
+    if let Some(handle) = native(window) {
+        unsafe { connect_window_lean(handle) }
     }
 }
 pub fn visible(window: &Window) -> bool {

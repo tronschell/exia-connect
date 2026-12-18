@@ -1241,7 +1241,10 @@ pub fn show(cx: &mut App) {
     }) {
         Ok((handle, _)) => {
             cx.global_mut::<Shell>().window = Some(handle);
-            let _ = handle.update(cx, |_, window, _| crate::tray::front(window));
+            let _ = handle.update(cx, |_, window, _| {
+                crate::tray::lean(window);
+                crate::tray::front(window);
+            });
             cx.activate(true);
         }
         Err(e) => {
