@@ -321,11 +321,7 @@ async fn open(addr: SocketAddr, file: &mut RpPairingFile) -> Result<Tunnel> {
         let mut handle = adapter.to_async_handle();
         log(&format!("tunnel: up {info:?}"));
         let rsd = RsdHandshake::new(handle.connect(info.server_rsd_port).await?).await?;
-        log(&format!(
-            "tunnel: rsd {} services, properties {:?}",
-            rsd.services.len(),
-            rsd.properties.keys().collect::<Vec<_>>()
-        ));
+        log(&format!("tunnel: rsd {} services", rsd.services.len()));
         anyhow::Ok(Tunnel { handle, rsd })
     })
     .await
