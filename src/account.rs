@@ -5,7 +5,7 @@ use isideload::{
     anisette::remote_v3::RemoteV3AnisetteProvider,
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::developer_session::{
-        AppIdsApi, DeveloperDeviceType, DeveloperSession, DeveloperTeam, DevicesApi, TeamsApi,
+        DeveloperSession, DeveloperTeam, DevicesApi, TeamsApi,
     },
     sideload::{
         SideloaderBuilder,
@@ -185,9 +185,7 @@ impl Account {
         )
         .await
         .map_err(|_| anyhow::anyhow!("Apple couldn’t provide a signing certificate."))?;
-        let known = self
-            .session
-            .list_app_ids(team, DeveloperDeviceType::Tvos)
+        let known = portal_tv::app_ids(&mut self.session, team)
             .await
             .map_err(|_| anyhow::anyhow!("Apple TV signing is unavailable for this team."))?;
         let mut profiles = Vec::new();
@@ -206,19 +204,16 @@ impl Account {
             {
                 found.clone()
             } else {
-                self.session
-                    .add_app_id(
-                        team,
-                        if key == id { "ExiaTV" } else { "ExiaTopShelf" },
-                        key,
-                        DeveloperDeviceType::Tvos,
-                    )
-                    .await
+                portal_tv::add_app_id(
+                    &mut self.session,
+                    team,
+                    if key == id { "ExiaTV" } else { "ExiaTopShelf" },
+                    key,
+                )
+                .await
                     .map_err(|_| anyhow::anyhow!("Apple couldn’t register the TV app."))?
             };
-            let p = self
-                .session
-                .download_team_provisioning_profile(team, &identifier, DeveloperDeviceType::Tvos)
+            let p = portal_tv::profile(&mut self.session, team, &identifier)
                 .await
                 .map_err(|_| anyhow::anyhow!("Apple couldn’t provision this Apple TV."))?;
             if key == id {
@@ -246,25 +241,17 @@ impl Account {
     }
     pub async fn sign(&mut self, device: &Device, app: &Path) -> Result<SystemTime> {
         let team = self.teams[self.index].clone();
-        self.session
-            .ensure_device_registered(
-                &team,
-                &device.name,
-                device.id(),
-                device.tv.then_some(DeveloperDeviceType::Tvos),
-            )
-            .await
-            .map_err(|e| {
-                crate::tv::log(&format!(
-                    "register: tv={} id={}.. len={} {e:?}",
-                    device.tv,
-                    device.id().get(..8).unwrap_or_default(),
-                    device.id().len()
-                ));
-                anyhow::anyhow!(
-                    "Apple couldn’t register this device. Check your account and device limit."
-                )
-            })?;
+        let registered = if device.tv {
+            portal_tv::ensure_device(&mut self.session, &team, &device.name, device.id()).await
+        } else {
+            self.session
+                .ensure_device_registered(&team, &device.name, device.id(), None)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        registered.map_err(|_| {
+            anyhow::anyhow!("Apple couldn’t register this device. Check your account and device limit.")
+        })?;
         if device.tv {
             self.sign_tv(app, &team).await?;
         } else {
@@ -334,5 +321,104 @@ impl Account {
             expiry = Some(expiry.map_or(end, |e: SystemTime| e.min(end)));
         }
         expiry.context("Missing profile expiry.")
+    }
+}
+
+/// Apple's developer portal serves tvOS through its iOS routes and picks the
+/// platform from two request fields. A `tvos/` route answers 404.
+mod portal_tv {
+    use anyhow::{Result, anyhow};
+    use isideload::dev::{
+        app_ids::{AppId, ListAppIdsResponse, Profile},
+        developer_session::DeveloperSession,
+        devices::DeveloperDevice,
+        teams::DeveloperTeam,
+    };
+    use plist::{Dictionary, Value};
+
+    fn url(endpoint: &str) -> String {
+        format!(
+            "https://developerservices2.apple.com/services/QH65B2/ios/{endpoint}.action?clientId=XABBG36SBA"
+        )
+    }
+    fn body(team: &DeveloperTeam, extra: &[(&str, &str)]) -> Dictionary {
+        let mut d = Dictionary::new();
+        d.insert("teamId".into(), Value::String(team.team_id.clone()));
+        for (k, v) in extra {
+            d.insert((*k).into(), Value::String((*v).into()));
+        }
+        d.insert("DTDK_Platform".into(), Value::String("tvos".into()));
+        d.insert("subPlatform".into(), Value::String("tvOS".into()));
+        d
+    }
+    fn fail(step: &str, e: impl std::fmt::Debug) -> anyhow::Error {
+        let detail = format!("{e:?}");
+        crate::tv::log(&format!("portal {step}: {}", detail.lines().next().unwrap_or_default()));
+        anyhow!(detail)
+    }
+
+    pub async fn ensure_device(
+        s: &mut DeveloperSession,
+        team: &DeveloperTeam,
+        name: &str,
+        udid: &str,
+    ) -> Result<()> {
+        let devices: Vec<DeveloperDevice> = s
+            .send_dev_request(&url("listDevices"), body(team, &[]), "devices")
+            .await
+            .map_err(|e| fail("listDevices", e))?;
+        if devices.iter().any(|d| d.device_number.eq_ignore_ascii_case(udid)) {
+            return Ok(());
+        }
+        let name: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+            .collect();
+        let name = if name.trim().is_empty() { "Apple TV".to_owned() } else { name };
+        match s
+            .send_dev_request::<DeveloperDevice>(
+                &url("addDevice"),
+                body(team, &[("name", &name), ("deviceNumber", udid)]),
+                "device",
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) if format!("{e:?}").to_ascii_lowercase().contains("already exists") => Ok(()),
+            Err(e) => Err(fail("addDevice", e)),
+        }
+    }
+
+    pub async fn app_ids(s: &mut DeveloperSession, team: &DeveloperTeam) -> Result<ListAppIdsResponse> {
+        let response = s
+            .send_dev_request_no_response(&url("listAppIds"), body(team, &[]))
+            .await
+            .map_err(|e| fail("listAppIds", e))?;
+        plist::from_value(&Value::Dictionary(response)).map_err(|e| fail("listAppIds parse", e))
+    }
+
+    pub async fn add_app_id(
+        s: &mut DeveloperSession,
+        team: &DeveloperTeam,
+        name: &str,
+        identifier: &str,
+    ) -> Result<AppId> {
+        s.send_dev_request(
+            &url("addAppId"),
+            body(team, &[("identifier", identifier), ("name", name)]),
+            "appId",
+        )
+        .await
+        .map_err(|e| fail("addAppId", e))
+    }
+
+    pub async fn profile(s: &mut DeveloperSession, team: &DeveloperTeam, app: &AppId) -> Result<Profile> {
+        s.send_dev_request(
+            &url("downloadTeamProvisioningProfile"),
+            body(team, &[("appIdId", &app.app_id_id)]),
+            "provisioningProfile",
+        )
+        .await
+        .map_err(|e| fail("downloadTeamProvisioningProfile", e))
     }
 }
