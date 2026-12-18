@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build x64 app and installer
+      - name: Build x64 app
         shell: pwsh
         run: |
           rustup show active-toolchain
@@ -26,7 +26,7 @@ jobs:
           if (!$fxc) { throw "Windows SDK shader compiler missing" }
           $env:GPUI_FXC_PATH = $fxc.FullName
           ./packaging/windows.ps1
-          Get-FileHash -Algorithm SHA256 "dist/Exia-Connect-Windows-x64.exe", "target/setup-files/Exia Connect.exe" | Format-List
+          Get-FileHash -Algorithm SHA256 "dist/Exia-Connect-Windows-x64.exe" | Format-List
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x64
