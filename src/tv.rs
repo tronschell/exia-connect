@@ -49,6 +49,7 @@ struct Advert {
     addr: SocketAddr,
     identifier: String,
     tag: String,
+    tv_name: Option<String>,
 }
 #[derive(Default)]
 struct Seen {
@@ -99,7 +100,7 @@ impl Record {
     }
 }
 
-fn log(step: &str) {
+pub fn log(step: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("exia-connect-tv.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -209,6 +210,12 @@ fn observe(ty: &str, event: ServiceEvent) {
                     .get_property_val_str("authTag")
                     .unwrap_or_default()
                     .to_owned(),
+                // The pairing screen's own record names the TV on recent tvOS.
+                tv_name: s
+                    .get_property_val_str("model")
+                    .filter(|m| m.starts_with("AppleTV"))
+                    .and(s.get_property_val_str("name"))
+                    .map(str::to_owned),
             };
             if ty == PAIRED {
                 state.paired.insert(s.fullname.clone(), advert);
@@ -259,7 +266,9 @@ pub fn list() -> Vec<Device> {
     }
     for advert in &pairing {
         let ip = advert.addr.ip();
-        let Some(name) = tvs.get(&ip) else { continue };
+        let Some(name) = advert.tv_name.as_ref().or(tvs.get(&ip)) else {
+            continue;
+        };
         if devices.iter().any(|d| d.link.as_ref().is_some_and(|l| l.addr.ip() == ip)) {
             continue;
         }

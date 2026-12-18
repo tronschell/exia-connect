@@ -184,7 +184,12 @@ impl Account {
                 device.tv.then_some(DeveloperDeviceType::Tvos),
             )
             .await
-            .map_err(|_| {
+            .map_err(|e| {
+                crate::tv::log(&format!(
+                    "register: tv={} id-len={} {e:?}",
+                    device.tv,
+                    device.id().len()
+                ));
                 anyhow::anyhow!(
                     "Apple couldn’t register this device. Check your account and device limit."
                 )
