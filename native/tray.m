@@ -14,11 +14,13 @@ extern void connect_tray_request(int kind);
 @interface ExiaStatus : NSObject <NSMenuDelegate>
 @property(strong) NSStatusItem *item;
 @property BOOL busy;
+@property BOOL offerUpdate;
 @property(strong) NSMutableArray<NSMenuItem *> *devices;
 @end
 static ExiaStatus *status;
 @implementation ExiaStatus
 - (void)open:(id)sender { connect_tray_request(1); }
+- (void)updateEvery:(id)sender { connect_tray_request(3); }
 - (void)quit:(id)sender {
     if (!self.busy) [NSApp terminate:nil];
 }
@@ -35,6 +37,8 @@ static ExiaStatus *status;
     if (self.devices.count == 0)
         [menu addItemWithTitle:@"No connected devices" action:nil keyEquivalent:@""].enabled = NO;
     [menu addItem:NSMenuItem.separatorItem];
+    if (self.offerUpdate && !self.busy)
+        [menu addItemWithTitle:@"Update All" action:@selector(updateEvery:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Open Exia Connect" action:@selector(open:) keyEquivalent:@""].target = self;
     NSMenuItem *quit = [menu addItemWithTitle:@"Quit Exia Connect" action:@selector(quit:) keyEquivalent:@"q"];
     quit.target = self;
@@ -94,6 +98,7 @@ void connect_tray_reveal(void) {
     });
 }
 void connect_tray_busy(int busy) { status.busy = busy != 0; }
+void connect_tray_update_all(int offer) { status.offerUpdate = offer != 0; }
 void connect_window_front(void *view) {
     NSWindow *window = [(__bridge NSView *)view window];
     if (!window) return;
@@ -157,11 +162,11 @@ void connect_notify_setup(int ask) {
         center.delegate = notices;
         [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
                                                         object:nil queue:nil
-                                                    usingBlock:^(NSNotification *n) { notify_refresh(); }];
+                                                    usingBlock:^(NSNotification *n) { (void)n; notify_refresh(); }];
     }
     if (ask) {
         [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
-                              completionHandler:^(BOOL granted, NSError *error) { notify_refresh(); }];
+                              completionHandler:^(BOOL granted, NSError *error) { (void)granted; (void)error; notify_refresh(); }];
     } else {
         notify_refresh();
     }
@@ -180,6 +185,12 @@ void connect_notify(const char *title, const char *body) {
         content.sound = UNNotificationSound.defaultSound;
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:NSUUID.UUID.UUIDString
                                                                               content:content trigger:nil];
-        [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil];
+        // Asking again only answers with the saved choice; the first time it waits for the person.
+        UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+        [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                              completionHandler:^(BOOL granted, NSError *error) {
+            (void)error;
+            if (granted) [center addNotificationRequest:request withCompletionHandler:nil];
+        }];
     });
 }

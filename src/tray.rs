@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn connect_tray_stop();
     fn connect_tray_reveal();
     fn connect_tray_busy(busy: i32);
+    fn connect_tray_update_all(offer: i32);
     fn connect_window_front(handle: *mut c_void);
     fn connect_window_visible(handle: *mut c_void) -> i32;
     fn connect_window_lean(handle: *mut c_void);
@@ -25,6 +26,7 @@ unsafe extern "C" {
 pub enum Request {
     Open,
     Quit,
+    UpdateAll,
 }
 
 static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
@@ -33,7 +35,11 @@ static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
 #[unsafe(no_mangle)]
 extern "C" fn connect_tray_request(kind: i32) {
     if let Some(send) = REQUESTS.get() {
-        let _ = send.try_send(if kind == 2 { Request::Quit } else { Request::Open });
+        let _ = send.try_send(match kind {
+            2 => Request::Quit,
+            3 => Request::UpdateAll,
+            _ => Request::Open,
+        });
     }
 }
 
@@ -81,6 +87,9 @@ pub fn wait_exit(pid: u32, ms: u32) -> bool {
 }
 pub fn busy(value: bool) {
     unsafe { connect_tray_busy(value as i32) }
+}
+pub fn update_all(offer: bool) {
+    unsafe { connect_tray_update_all(offer as i32) }
 }
 pub fn clear() {
     unsafe {

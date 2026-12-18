@@ -56,6 +56,8 @@ pub struct View {
     warning: Option<String>,
     message: Option<String>,
     auto: bool,
+    notify: bool,
+    batch: Option<Vec<String>>,
     ready: Option<crate::update::Staged>,
     update_fallback: Option<(String, String)>,
     tray: bool,
@@ -143,6 +145,10 @@ fn field(
 impl View {
     fn new(tray: bool, cx: &mut Context<Self>) -> Self {
         let auto = service::auto_preference();
+        let notify = crate::notice::preference();
+        if notify {
+            crate::notice::setup(true);
+        }
         let remembered = crate::account::saved_sign_in().is_some();
         let (send, events) = service::start(auto);
         let listener = cx.spawn(async move |this, cx| {
@@ -194,6 +200,8 @@ impl View {
             warning: None,
             message: None,
             auto,
+            notify,
+            batch: None,
             ready: None,
             update_fallback: None,
             tray,
@@ -229,6 +237,8 @@ impl View {
         let code = field(window, cx, "Verification code", true, &code);
         let pin = field(window, cx, "Code", false, &pin);
         let subscriptions = vec![
+            // Notification permission can change in System Settings while Connect is away.
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
             cx.subscribe_in(&email, window, |v, _, e: &InputEvent, w, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     if v.input().password.read(cx).value().is_empty() {
@@ -324,6 +334,7 @@ impl View {
                 crate::tray::busy(false);
                 self.working = false;
                 self.progress = None;
+                self.batch = None;
                 self.challenge = None;
                 self.pair = None;
             }
@@ -389,6 +400,41 @@ impl View {
         } else {
             self.submit(Action::Install(d, r), cx);
         }
+    }
+    // Connected devices that already run Exia and need an Update or a Renew.
+    fn batch(&self) -> Vec<(Device, Release)> {
+        self.rows
+            .iter()
+            .filter(|e| e.installed.is_some() && !e.device.pairing())
+            .filter_map(|e| {
+                let (label, blocked, ..) = self.row_status(e);
+                let r = self.releases.for_device(&e.device)?;
+                (!blocked && matches!(label, "Update" | "Renew"))
+                    .then(|| (e.device.clone(), r.clone()))
+            })
+            .collect()
+    }
+    fn update_all(&mut self, cx: &mut Context<Self>) {
+        let batch = self.batch();
+        if batch.len() < 2 || self.working {
+            return;
+        }
+        let ids = batch.iter().map(|(d, _)| d.id().to_owned()).collect();
+        self.submit(Action::UpdateAll(batch), cx);
+        if self.working {
+            self.batch = Some(ids);
+        }
+        self.refresh_tray();
+    }
+    fn set_notify(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.notify = on;
+        if !crate::notice::set_preference(on) {
+            self.error = Some("Notifications changed for this session only.".into());
+        }
+        if on {
+            crate::notice::setup(true);
+        }
+        cx.notify();
     }
     fn send_code(&mut self, code: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(code) = &code
@@ -724,6 +770,7 @@ impl View {
             };
             crate::tray::device(&entry.device, &state, false);
         }
+        crate::tray::update_all(!self.working && self.batch().len() >= 2);
     }
     fn device_row(&self, i: usize, entry: &Row, cx: &mut Context<Self>) -> Div {
         let (label, blocked, upgrade, latest, days) = self.row_status(entry);
@@ -889,7 +936,7 @@ impl View {
                 n => format!("Last checked {} h ago", n / 60),
             }
         };
-        let mut foot = row().justify_between().px_1().child(
+        let foot = row().px_1().child(
             secondary("check", status)
                 .small()
                 .icon(IconName::RefreshCw)
@@ -897,24 +944,48 @@ impl View {
                 .disabled(self.working)
                 .on_click(cx.listener(|v, _, _, cx| v.submit(Action::Check, cx))),
         );
-        foot = foot.child(
-            row()
-                .gap_2()
-                .child(div().text_size(px(14.)).child("Auto-renew"))
-                .child(
-                    Switch::new("auto")
-                        .accessibility_label("Automatic renewal")
-                        .color(rgb(MINT))
-                        .checked(self.auto)
-                        .tooltip("Renew while signed in with your device connected")
-                        .disabled(self.working)
-                        .on_click(cx.listener(|v, on: &bool, _, cx| {
-                            v.auto = *on;
-                            v.submit(Action::Auto(*on), cx);
-                        })),
-                ),
+        let mut heading = row().justify_between().h(px(36.)).px_2().child(
+            div()
+                .id("devices")
+                .role(Role::Heading)
+                .text_size(px(17.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Devices"),
         );
-        let mut panel = column().gap_4().child(group).child(foot);
+        let ready = self.batch();
+        if let Some(ids) = &self.batch {
+            let at = self
+                .progress
+                .as_ref()
+                .and_then(|(id, _, _)| ids.iter().position(|i| i == id))
+                .map_or(1, |n| n + 1);
+            heading = heading.child(
+                Button::new("update-all")
+                    .label(format!("Updating {at} of {}", ids.len()))
+                    .rounded(px(20.))
+                    .small()
+                    .h(px(36.))
+                    .px_4()
+                    .disabled(true),
+            );
+        } else if ready.len() >= 2 {
+            heading = heading.child(
+                Button::new("update-all")
+                    .label("Update All")
+                    .primary()
+                    .rounded(px(20.))
+                    .small()
+                    .h(px(36.))
+                    .px_4()
+                    .tab_stop(true)
+                    .accessibility_label(format!("Update All, {} devices", ready.len()))
+                    .on_click(cx.listener(|v, _, _, cx| v.update_all(cx))),
+            );
+        }
+        let mut panel = column()
+            .gap_4()
+            .child(column().gap_3().child(heading).child(group))
+            .child(foot);
         if let Some((version, url)) = self
             .releases
             .desktop
@@ -937,49 +1008,216 @@ impl View {
         panel
     }
     fn options(&self, cx: &mut Context<Self>) -> Div {
-        let mut page = column().gap_3();
-        if self.teams.is_empty() {
-            page = page.child(primary("account", "Apple Account").on_click(cx.listener(
-                |v, _, w, cx| {
-                    v.pending = None;
-                    v.account = true;
-                    v.options = false;
-                    v.input().email.update(cx, |s, cx| s.focus(w, cx));
-                    cx.notify();
-                },
-            )));
+        use crate::notice::{Permission, permission, settings_url};
+        let notifications = setting(IconName::Bell, "Notifications");
+        let notifications = if self.notify && permission() == Permission::Blocked {
+            notifications.child(
+                pill("allow", "Allow in Settings")
+                    .child(Icon::new(IconName::ArrowUpRight).with_size(px(14.)))
+                    .on_click(|_, _, cx| cx.open_url(settings_url())),
+            )
         } else {
-            if self.teams.len() > 1 {
-                page = page.child(caption("Select the team to sign with."));
-            }
-            for (i, t) in self.teams.iter().enumerate() {
-                page = page.child(
-                    Button::new(("team", i))
-                        .label(t.clone())
-                        .when(i == self.team, |b| b.icon(IconName::Check))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.options = false;
-                            v.submit(Action::Team(i), cx);
+            notifications.child(
+                Switch::new("notify")
+                    .accessibility_label("Notifications")
+                    .color(rgb(MINT))
+                    .checked(self.notify)
+                    .on_click(cx.listener(|v, on: &bool, _, cx| v.set_notify(*on, cx))),
+            )
+        };
+        let toggles = card()
+            .child(
+                setting(IconName::RefreshCw, "Auto-renew").child(
+                    Switch::new("auto")
+                        .accessibility_label("Auto-renew")
+                        .color(rgb(MINT))
+                        .checked(self.auto)
+                        .disabled(self.working)
+                        .on_click(cx.listener(|v, on: &bool, _, cx| {
+                            v.auto = *on;
+                            v.submit(Action::Auto(*on), cx);
                         })),
-                );
-            }
-            page = page.child(
-                secondary("out", "Sign out").on_click(cx.listener(|v, _, _, cx| {
-                    v.options = false;
-                    v.submit(Action::SignOut, cx);
-                })),
+                ),
+            )
+            .child(rule())
+            .child(notifications);
+        let mut account = card();
+        if self.teams.is_empty() {
+            account = account.child(
+                setting(IconName::User, "Apple Account").child(
+                    Button::new("sign-in")
+                        .label("Sign In")
+                        .primary()
+                        .rounded(px(16.))
+                        .small()
+                        .h(px(32.))
+                        .px(px(14.))
+                        .tab_stop(true)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.pending = None;
+                            v.account = true;
+                            v.options = false;
+                            v.input().email.update(cx, |s, cx| s.focus(w, cx));
+                            cx.notify();
+                        })),
+                ),
             );
+        } else {
+            let email = self.input().email.read(cx).value().trim().to_owned();
+            let single = self.teams.len() == 1;
+            let who = column()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if email.is_empty() { "Apple Account".to_owned() } else { email }),
+                )
+                .when(single, |c| c.child(mono(self.teams[0].clone()).truncate()));
+            account = account.child(
+                row()
+                    .min_h(px(62.))
+                    .gap_3()
+                    .child(Icon::new(IconName::User).with_size(px(18.)).flex_none())
+                    .child(who)
+                    .child(
+                        pill("out", "Sign Out")
+                            .disabled(self.working)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.options = false;
+                                v.submit(Action::SignOut, cx);
+                            })),
+                    ),
+            );
+            if !single {
+                for (i, t) in self.teams.iter().enumerate() {
+                    let chosen = i == self.team;
+                    account = account.child(rule()).child(
+                        div()
+                            .id(("team", i))
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if !chosen {
+                                    v.options = false;
+                                    v.submit(Action::Team(i), cx);
+                                }
+                            }))
+                            .child(setting(IconName::Users, t.clone()).when(chosen, |r| {
+                                r.child(Icon::new(IconName::Check).with_size(px(17.)))
+                            })),
+                    );
+                }
+            }
         }
-        page=page.child(caption(if cfg!(windows){"Open Apple Devices, connect over USB, unlock your iPhone or iPad and tap Trust. For Apple TV, open Settings › Remotes and Devices › Remote App and Devices on the TV, on the same network, then choose Pair."}else{"Connect your iPhone or iPad over USB, unlock it and tap Trust. For Apple TV, pair in Xcode over the same network."}))
-            .child(caption("Open Exia on the device. Enable Developer Mode and trust the signing account if prompted."))
-            .child(caption("Connect checks for updates every 6 hours. Auto-renew runs with 3 days left while Connect is open and your device is connected."))
-            .child(secondary("back","Done").on_click(cx.listener(|v,_,_,cx|{v.options=false;cx.notify();})));
-        page.child(
-            secondary("quit", "Quit Exia Connect")
-                .disabled(self.working)
-                .on_click(|_, _, cx| cx.quit()),
-        )
+        let facts = card()
+            .py_2()
+            .child(line(
+                IconName::Smartphone,
+                if cfg!(windows) {
+                    "iPhone or iPad: open Apple Devices, connect over USB, unlock it and tap Trust"
+                } else {
+                    "iPhone or iPad: connect over USB, unlock it and tap Trust"
+                },
+            ))
+            .child(line(
+                IconName::Tv,
+                if cfg!(windows) {
+                    "Apple TV: open Settings › Remotes and Devices › Remote App and Devices, then Pair here"
+                } else {
+                    "Apple TV: pair it in Xcode on the same network"
+                },
+            ))
+            .child(line(
+                IconName::ShieldCheck,
+                "On the device: turn on Developer Mode and trust the signing account",
+            ))
+            .child(rule().my(px(6.)))
+            .child(line(IconName::Clock, "Checks for new versions every 6 hours"))
+            .child(line(
+                IconName::RefreshCw,
+                "Renews with 3 days left while the device is connected",
+            ));
+        let footer = row()
+            .justify_between()
+            .pl_1()
+            .child(
+                secondary("quit", "Quit Exia Connect")
+                    .small()
+                    .icon(IconName::Power)
+                    .disabled(self.working)
+                    .on_click(|_, _, cx| cx.quit()),
+            )
+            .child(
+                row().gap_3().child(mono(env!("CARGO_PKG_VERSION"))).child(
+                    Button::new("done")
+                        .label("Done")
+                        .primary()
+                        .rounded(px(20.))
+                        .h(px(40.))
+                        .px_5()
+                        .tab_stop(true)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.options = false;
+                            cx.notify();
+                        })),
+                ),
+            );
+        column()
+            .gap_3()
+            .child(toggles)
+            .child(account)
+            .child(facts)
+            .child(footer)
     }
+}
+
+fn card() -> Div {
+    column()
+        .rounded(px(20.))
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(LINE))
+        .px_4()
+}
+fn setting(icon: IconName, name: impl Into<SharedString>) -> Div {
+    row()
+        .min_h(px(52.))
+        .gap_3()
+        .child(Icon::new(icon).with_size(px(18.)).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(name.into()),
+        )
+}
+fn pill(id: &'static str, label: &'static str) -> Button {
+    Button::new(id)
+        .label(label)
+        .rounded(px(16.))
+        .h(px(32.))
+        .px(px(14.))
+        .bg(rgb(0x1c1c1c))
+        .border_1()
+        .border_color(rgb(0x2a2a2a))
+        .tab_stop(true)
+}
+fn line(icon: IconName, text: &'static str) -> Div {
+    row()
+        .items_start()
+        .gap(px(12.))
+        .py(px(7.))
+        .text_size(px(14.))
+        .line_height(px(19.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(Icon::new(icon).with_size(px(17.)).mt(px(1.)).flex_none())
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 fn remaining(days: u64) -> String {
@@ -1183,6 +1421,10 @@ pub fn launch(hidden: bool, cx: &mut App) {
             while let Ok(request) = requests.recv().await {
                 let _ = cx.update(|cx| match request {
                     crate::tray::Request::Open => show(cx),
+                    crate::tray::Request::UpdateAll => {
+                        let view = cx.global::<Shell>().view.clone();
+                        view.update(cx, |v, cx| v.update_all(cx));
+                    }
                     crate::tray::Request::Quit => {
                         let shell = cx.global::<Shell>();
                         if !shell.view.read(cx).working {

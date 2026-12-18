@@ -54,6 +54,7 @@ pub enum Action {
     SignOut,
     Team(usize),
     Install(Device, Release),
+    UpdateAll(Vec<(Device, Release)>),
     Pair(Device),
     Auto(bool),
     #[cfg(target_os = "macos")]
@@ -535,6 +536,29 @@ impl Service {
             Action::Install(d, r) => {
                 self.install(&d, &r, None).await?;
                 self.scan(false).await;
+            }
+            // One device after another, only where Exia is already installed.
+            Action::UpdateAll(batch) => {
+                let mut failed = vec![];
+                for (d, r) in batch {
+                    let Some(bundle) = self.signer.as_ref().map(|s| s.bundle()) else {
+                        anyhow::bail!("Sign in to continue.");
+                    };
+                    if !matches!(d.installed(&bundle).await, Ok(Some(_))) {
+                        continue;
+                    }
+                    if let Err(e) = self.install(&d, &r, None).await {
+                        failed.push(format!(
+                            "{} couldn’t update. {}",
+                            d.name,
+                            crate::friendly::message(&e)
+                        ));
+                    }
+                }
+                self.scan(false).await;
+                if !failed.is_empty() {
+                    anyhow::bail!(failed.join(" "));
+                }
             }
             Action::Pair(d) => {
                 let tx = self.out.clone();

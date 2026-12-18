@@ -276,6 +276,7 @@ impl Notices {
     }
     pub fn releases(&mut self, available: &[&Release]) {
         let mut fresh = vec![];
+        let mut newest = None;
         let mut behind: Vec<String> = vec![];
         for r in available {
             let tv = r.platform == Platform::Tv;
@@ -285,6 +286,7 @@ impl Notices {
                 continue;
             }
             fresh.push(id);
+            newest.get_or_insert(r.version.clone());
             for k in mine {
                 if matches!(r.compare(&k.version, &k.build), Ok(Order::Greater)) && !behind.contains(&k.name) {
                     behind.push(k.name.clone());
@@ -299,15 +301,15 @@ impl Notices {
         self.store.announced.drain(..extra);
         self.dirty = true;
         self.save();
-        let Some(newest) = available.first() else { return };
+        let Some(newest) = newest else { return };
         match behind.as_slice() {
             [] => {}
             [one] => post(
-                &format!("Exia {} is ready", newest.version),
+                &format!("Exia {newest} is ready"),
                 &format!("Open Exia Connect to update {one}."),
             ),
             many => post(
-                &format!("Exia {} is ready", newest.version),
+                &format!("Exia {newest} is ready"),
                 &format!("Update All puts it on your {} devices.", many.len()),
             ),
         }

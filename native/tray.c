@@ -12,7 +12,7 @@
 #define EXIA_NOTIFY_MSG (WM_APP + 0x376)
 static UINT taskbar_created;
 static NOTIFYICONDATAW icon;
-static BOOL busy, added;
+static BOOL busy, added, offer_update;
 
 typedef struct {
     WCHAR text[256];
@@ -122,6 +122,7 @@ static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
                 }
             }
             AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+            if (offer_update && !busy) AppendMenuW(menu,MF_STRING,3,L"Update All");
             AppendMenuW(menu,MF_STRING,1,L"Open Exia Connect");
             AppendMenuW(menu,MF_STRING | (busy ? MF_GRAYED : 0),2,L"Quit Exia Connect");
             SetForegroundWindow(w);
@@ -131,6 +132,7 @@ static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
             PostMessageW(w,WM_NULL,0,0);
             if (cmd==1) connect_tray_request(1);
             if (cmd==2 && !busy) connect_tray_request(2);
+            if (cmd==3 && !busy) connect_tray_request(3);
         }
         return 0;
     }
@@ -172,6 +174,7 @@ void connect_tray_reveal(void) {
     if(added) PostMessageW(tray_window, EXIA_TRAY_MSG, icon.uID, NIN_KEYSELECT);
 }
 void connect_tray_busy(int value) {busy=value!=0;}
+void connect_tray_update_all(int value) {offer_update=value!=0;}
 void connect_window_front(void *handle) {
     HWND w=(HWND)handle;
     ShowWindow(w, IsIconic(w) ? SW_RESTORE : SW_SHOW);
