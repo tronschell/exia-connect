@@ -186,8 +186,9 @@ impl Account {
             .await
             .map_err(|e| {
                 crate::tv::log(&format!(
-                    "register: tv={} id-len={} {e:?}",
+                    "register: tv={} id={}.. len={} {e:?}",
                     device.tv,
+                    device.id().get(..8).unwrap_or_default(),
                     device.id().len()
                 ));
                 anyhow::anyhow!(
