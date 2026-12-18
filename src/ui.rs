@@ -1258,8 +1258,13 @@ pub fn show(cx: &mut App) {
 
 // The window is closing to the tray: remember where it was, then return the memory it used.
 fn retire(window: &mut Window, cx: &mut App) {
+    // Reopen at the same place and content size. The frame also counts the title bar.
+    let viewport = window.viewport_size();
     let shell = cx.global_mut::<Shell>();
-    shell.bounds = Some(window.window_bounds());
+    shell.bounds = Some(match window.window_bounds() {
+        WindowBounds::Windowed(frame) => WindowBounds::Windowed(Bounds::new(frame.origin, viewport)),
+        other => other,
+    });
     shell.window = None;
     settle_later(cx, 2);
 }
