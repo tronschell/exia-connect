@@ -117,6 +117,7 @@ fn field(
 impl View {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let auto = service::auto_preference();
+        let remembered = crate::account::saved_sign_in().map(|s| s.email);
         let (send, events) = service::start(auto);
         let tray = crate::tray::start(window);
         let weak = cx.weak_entity();
@@ -140,7 +141,12 @@ impl View {
                 }
             }
         });
-        Self {
+        let email = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Apple Account email")
+                .default_value(remembered.clone().unwrap_or_default())
+        });
+        let mut view = Self {
             send,
             _listener: listener,
             icon: Arc::new(Image::from_bytes(
@@ -161,7 +167,7 @@ impl View {
             account: false,
             teams: vec![],
             team: 0,
-            email: field(window, cx, "Apple Account email", false),
+            email,
             password: field(window, cx, "Password", true),
             code: field(window, cx, "Verification code", true),
             challenge: None,
@@ -171,7 +177,11 @@ impl View {
             warning: None,
             message: None,
             auto,
+        };
+        if remembered.is_some() {
+            view.working = view.send.try_send(Action::Restore).is_ok();
         }
+        view
     }
     fn receive(&mut self, event: Event) {
         match event {
@@ -190,18 +200,21 @@ impl View {
                     self.last_check = Some(Instant::now());
                 }
             }
-            Event::Signing(teams, index) => {
+            Event::Signing(teams, index, choose) => {
                 self.disconnected.clear();
                 self.rows.clear();
                 self.needs_attention = None;
                 self.account = false;
-                let teams_len = teams.len();
                 self.teams = teams;
                 self.team = index;
-                self.options = teams_len > 1;
+                self.options = choose;
                 self.pending = None;
             }
-            Event::Challenge(options, reply) => self.challenge = Some((options, reply)),
+            Event::Challenge(options, reply) => {
+                self.account = true;
+                self.options = false;
+                self.challenge = Some((options, reply));
+            }
             Event::Progress(id, text, n) => {
                 if self.needs_attention.as_ref() == Some(&id) {
                     self.needs_attention = None;
@@ -335,6 +348,11 @@ impl View {
                         .aria_label("Password")
                         .disabled(self.working),
                 )
+                .child(caption(if cfg!(windows) {
+                    "Your email and password are saved only in Windows Credential Manager on this PC, so renewals never ask again. They’re never sent to Exia or stored anywhere else. Sign out to delete them."
+                } else {
+                    "Your email and password are saved only in this Mac’s Keychain, so renewals never ask again. They’re never sent to Exia or stored anywhere else. Sign out to delete them."
+                }))
                 .child(
                     secondary("details", "Signing details")
                         .small()
@@ -345,7 +363,7 @@ impl View {
                         })),
                 );
             if self.details {
-                view=view.child(caption("Connect uses isideload and ani.iloader.app for authentication metadata. It registers your device and App IDs with Apple and may request a development certificate. It saves signing material in the system credential store and doesn’t save your password. Renewal needs an active session and a reachable device."));
+                view=view.child(caption("Connect uses isideload and ani.iloader.app for authentication metadata. It registers your device and App IDs with Apple and may request a development certificate. Your sign-in and signing material stay in the system credential store. Renewal signs in again on its own and needs a reachable device."));
             }
         }
         view.child(
@@ -718,7 +736,7 @@ impl View {
         }
         page=page.child(caption(if cfg!(windows){"Open Apple Devices, connect over USB, unlock your iPhone or iPad and tap Trust."}else{"Connect your iPhone or iPad over USB, unlock it and tap Trust. For Apple TV, pair in Xcode over the same network."}))
             .child(caption("Open Exia on the device. Enable Developer Mode and trust the signing account if prompted."))
-            .child(caption("Connect checks for updates every 6 hours. Auto-renew runs with 3 days left while Connect is open, signed in and connected."))
+            .child(caption("Connect checks for updates every 6 hours. Auto-renew runs with 3 days left while Connect is open and your device is connected."))
             .child(secondary("back","Done").on_click(cx.listener(|v,_,_,cx|{v.options=false;cx.notify();})));
         page.child(
             secondary("quit", "Quit Exia Connect")
