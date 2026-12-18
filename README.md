@@ -1,6 +1,6 @@
 # Exia Connect
 
-[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.1.0/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.1.0/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.1.0)
+[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.1.0/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.1.1/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.1.1)
 
 Exia Connect is a macOS and Windows utility for installing and updating Exia on Apple devices. Keep it in the menu bar or system tray to track downloads, check for updates and automatically renew signatures.
 
@@ -14,7 +14,7 @@ Exia Connect is a macOS and Windows utility for installing and updating Exia on 
 
 ## Get started
 
-These are preview builds. The Mac installer is signed and notarized. The Windows installer is unsigned.
+These are preview builds. The Mac installer (0.1.0) is signed and notarized. The Windows installer (0.1.1) is unsigned. If Windows setup showed “Another installation is in progress” with only one installer open, download the new Windows preview above and run it again.
 
 Open the installer and click **Install**. Connect your iPhone or iPad by USB, tap **Trust**, then choose **Install Exia**. Windows needs Apple Devices. Apple TV requires pairing in Xcode on a Mac and an available tvOS release.
 
