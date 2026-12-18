@@ -576,9 +576,7 @@ impl View {
             }
             if d.pairing() {
                 let dest = d.clone();
-                button = button
-                    .tooltip("Pair with the code on your TV")
-                    .on_click(cx.listener(move |v, _, w, cx| {
+                button = button.on_click(cx.listener(move |v, _, w, cx| {
                         v.submit(Action::Pair(dest.clone()), cx);
                         v.pin.update(cx, |s, cx| s.focus(w, cx));
                     }));

@@ -16,7 +16,9 @@ Exia Connect is a macOS and Windows utility for installing and updating Exia on 
 
 These are preview builds. The Mac installer (0.1.0) is signed and notarized. The Windows installer (0.1.1) is unsigned. If Windows setup showed “Another installation is in progress” with only one installer open, download the new Windows preview above and run it again.
 
-Open the installer and click **Install**. Connect your iPhone or iPad by USB, tap **Trust**, then choose **Install Exia**. Windows needs Apple Devices. Apple TV requires pairing in Xcode on a Mac and an available tvOS release.
+Open the installer and click **Install**. Connect your iPhone or iPad by USB, tap **Trust**, then choose **Install Exia**. Windows needs Apple Devices.
+
+For Apple TV, keep the TV and computer on the same network. On Windows, open Settings › Remotes and Devices › Remote App and Devices on the TV, choose **Pair** in Connect and enter the code the TV shows. On a Mac, pair the TV in Xcode.
 
 The version under each button comes from the same release feed as the [website](https://projectexia.com/). Connect downloads the player separately and checks GitHub for stable utility updates. Signing requires an Apple Account and uses [isideload](https://github.com/nab138/isideload) with `ani.iloader.app` for authentication metadata. Auto-renewal requires an active session and a reachable device.
 

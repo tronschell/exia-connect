@@ -99,6 +99,17 @@ impl Record {
     }
 }
 
+fn log(step: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("exia-connect-tv.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let _ = writeln!(f, "{}.{:03} {step}", now.as_secs(), now.subsec_millis());
+    }
+}
+
 fn store() -> KeyringStorage {
     KeyringStorage::new(STORE.into())
 }
@@ -227,6 +238,10 @@ pub fn list() -> Vec<Device> {
     let mut devices: Vec<Device> = vec![];
     for advert in &paired {
         if let Some(r) = saved.iter().find(|r| r.matches(advert)) {
+            if r.udid.is_empty() {
+                enrich_later(r.clone(), advert.addr);
+                continue;
+            }
             devices.push(Device {
                 id: r.udid.clone(),
                 handle: None,
@@ -272,13 +287,19 @@ struct Tunnel {
 
 async fn open(addr: SocketAddr, file: &mut RpPairingFile) -> Result<Tunnel> {
     timeout(Duration::from_secs(20), async {
+        log(&format!("tunnel: connecting {addr}"));
         let socket = TcpStream::connect(addr).await?;
         let mut client = RemotePairingClient::new(RpPairingSocket::new(socket), HOST);
         client
             .connect(file, async || String::new())
             .await
-            .map_err(|_| anyhow::anyhow!("This Apple TV no longer accepts Connect. Pair it again."))?;
+            .map_err(|e| {
+                log(&format!("tunnel: verify failed {e:?}"));
+                anyhow::anyhow!("This Apple TV no longer accepts Connect. Pair it again.")
+            })?;
+        log("tunnel: verified");
         let port = client.create_tcp_listener().await?;
+        log(&format!("tunnel: listener {port}"));
         let stream = TcpStream::connect(SocketAddr::new(addr.ip(), port)).await?;
         let tunnel = connect_tls_psk_tunnel_native(stream, client.encryption_key()).await?;
         let info = tunnel.info.clone();
@@ -289,7 +310,13 @@ async fn open(addr: SocketAddr, file: &mut RpPairingFile) -> Result<Tunnel> {
         );
         adapter.set_mss((info.mtu as usize).clamp(1280, 8192) - 60);
         let mut handle = adapter.to_async_handle();
+        log(&format!("tunnel: up {info:?}"));
         let rsd = RsdHandshake::new(handle.connect(info.server_rsd_port).await?).await?;
+        log(&format!(
+            "tunnel: rsd {} services, properties {:?}",
+            rsd.services.len(),
+            rsd.properties.keys().collect::<Vec<_>>()
+        ));
         anyhow::Ok(Tunnel { handle, rsd })
     })
     .await
@@ -382,67 +409,129 @@ where
         .context("Your Apple TV didn’t answer. Keep it on the same network.")??;
     let mut file = RpPairingFile::generate(HOST);
     let mut client = RemotePairingClient::new(RpPairingSocket::new(socket), HOST);
+    log(&format!("pair: connected {}", link.addr));
     timeout(Duration::from_secs(300), client.connect(&mut file, code))
         .await
         .context("Pairing timed out. Open the pairing screen on your Apple TV and try again.")?
-        .map_err(|_| anyhow::anyhow!("Pairing didn’t finish. Check the code on your TV and try again."))?;
+        .map_err(|e| {
+            log(&format!("pair: failed {e:?}"));
+            anyhow::anyhow!("Pairing didn’t finish. Check the code on your TV and try again.")
+        })?;
     let irk = file
         .alt_irk()
         .context("Pairing didn’t finish. Try again.")?
         .to_vec();
     let peer = client.paired_peer_device().ok().cloned();
     drop(client);
+    log("pair: paired");
+    let record = Record {
+        key: peer
+            .as_ref()
+            .map(|p| p.account_id.clone())
+            .unwrap_or_else(|| link.key.clone()),
+        public: hex(&file.public_key_bytes()),
+        private: hex(&file.private_key_bytes()),
+        identifier: file.identifier().to_owned(),
+        irk: hex(&irk),
+        udid: String::new(),
+        name: peer
+            .as_ref()
+            .map(|p| p.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| device.name.clone()),
+        os: String::new(),
+    };
+    // Keep the pairing even if the TV goes quiet before Connect reads its details.
+    save(&record)?;
     // tvOS serves tunnels only on its regular service, not on the pairing screen's.
     let mut addr = None;
     for _ in 0..20 {
-        let state = seen().lock().unwrap_or_else(|e| e.into_inner());
-        addr = state
+        addr = seen()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .paired
             .values()
-            .find(|a| {
-                a.addr.ip() == link.addr.ip()
-                    || PeerDevice::validate_auth_tag(&irk, &a.identifier, &a.tag)
-            })
+            .find(|a| record.matches(a) || a.addr.ip() == link.addr.ip())
             .map(|a| a.addr);
-        drop(state);
         if addr.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let addr = addr.unwrap_or(SocketAddr::new(link.addr.ip(), 49152));
-    let mut tunnel = open(addr, &mut file).await?;
-    let mut lockdown =
-        LockdownClient::connect_rsd(&mut tunnel.handle, &mut tunnel.rsd).await?;
+    enrich(record, addr.unwrap_or(SocketAddr::new(link.addr.ip(), 49152))).await
+}
+
+async fn details(t: &mut Tunnel) -> Result<(String, String)> {
+    let prop = |k: &str| {
+        t.rsd
+            .properties
+            .get(k)
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned)
+    };
+    if let (Some(udid), Some(os)) = (
+        prop("UniqueDeviceID"),
+        prop("OSVersion").or(prop("ProductVersion")),
+    ) {
+        return Ok((udid, os));
+    }
+    let mut lockdown = timeout(
+        Duration::from_secs(10),
+        LockdownClient::connect_rsd(&mut t.handle, &mut t.rsd),
+    )
+    .await
+    .context("Your Apple TV didn’t answer. Try again.")??;
     let mut read = async |key: &str| -> Result<String> {
-        lockdown
-            .get_value(Some(key), None)
-            .await?
+        timeout(Duration::from_secs(10), lockdown.get_value(Some(key), None))
+            .await
+            .context("Your Apple TV didn’t answer. Try again.")??
             .as_string()
             .map(str::to_owned)
             .context("Missing device information.")
     };
-    let udid = read("UniqueDeviceID").await?;
-    let os = read("ProductVersion").await?;
-    let name = read("DeviceName")
-        .await
-        .ok()
-        .or(peer.as_ref().map(|p| p.name.clone()))
-        .unwrap_or_else(|| device.name.clone());
+    Ok((read("UniqueDeviceID").await?, read("ProductVersion").await?))
+}
+
+async fn enrich(mut record: Record, addr: SocketAddr) -> Result<()> {
+    log(&format!("enrich: {addr}"));
+    let mut tunnel = open(addr, &mut record.file()?).await?;
+    let (udid, os) = details(&mut tunnel).await?;
+    log(&format!("enrich: os {os}"));
     // Lets a TV that never met Xcode show Developer Mode in Settings.
-    if let Ok(mut amfi) = AmfiClient::connect_rsd(&mut tunnel.handle, &mut tunnel.rsd).await {
-        let _ = amfi.reveal_developer_mode_option_in_ui().await;
+    if let Ok(Ok(mut amfi)) = timeout(
+        Duration::from_secs(5),
+        AmfiClient::connect_rsd(&mut tunnel.handle, &mut tunnel.rsd),
+    )
+    .await
+    {
+        let _ = timeout(
+            Duration::from_secs(5),
+            amfi.reveal_developer_mode_option_in_ui(),
+        )
+        .await;
     }
-    save(&Record {
-        key: peer.map(|p| p.account_id).unwrap_or_else(|| udid.clone()),
-        public: hex(&file.public_key_bytes()),
-        private: hex(&file.private_key_bytes()),
-        identifier: file.identifier().to_owned(),
-        irk: hex(&irk),
-        udid,
-        name,
-        os,
-    })
+    record.udid = udid;
+    record.os = os;
+    save(&record)?;
+    tunnels().lock().await.insert(record.key.clone(), tunnel);
+    log("enrich: saved");
+    Ok(())
+}
+
+fn enrich_later(record: Record, addr: SocketAddr) {
+    static BUSY: Mutex<Vec<String>> = Mutex::new(vec![]);
+    let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    if busy.contains(&record.key) {
+        return;
+    }
+    busy.push(record.key.clone());
+    let key = record.key.clone();
+    tokio::spawn(async move {
+        if let Err(e) = enrich(record, addr).await {
+            log(&format!("enrich: failed {e}"));
+        }
+        BUSY.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != key);
+    });
 }
 
 /// Starts Bonjour browsing early so TVs show up on the first scan.
