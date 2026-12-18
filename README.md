@@ -1,6 +1,6 @@
 # Exia Connect
 
-[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.1.0/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.1.1/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.1.1)
+[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.1.3/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.1.3/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.1.3)
 
 Exia Connect is a macOS and Windows utility for installing and updating Exia on Apple devices. Keep it in the menu bar or system tray to track downloads, check for updates and automatically renew signatures.
 
@@ -14,11 +14,11 @@ Exia Connect is a macOS and Windows utility for installing and updating Exia on 
 
 ## Get started
 
-These are preview builds. The Mac installer (0.1.0) is signed and notarized. The Windows installer (0.1.1) is unsigned. If Windows setup showed “Another installation is in progress” with only one installer open, download the new Windows preview above and run it again.
+These are preview builds. The Mac installer (0.1.3) is signed and notarized. The Windows installer (0.1.3) is unsigned. From 0.1.3 on, an installed Connect downloads new versions in the background and replaces itself when nothing is installing.
 
 Open the installer and click **Install**. Connect your iPhone or iPad by USB, tap **Trust**, then choose **Install Exia**. Windows needs Apple Devices. Apple TV requires pairing in Xcode on a Mac and an available tvOS release.
 
-The version under each button comes from the same release feed as the [website](https://projectexia.com/). Connect downloads the player separately and checks GitHub for stable utility updates. Signing requires an Apple Account and uses [isideload](https://github.com/nab138/isideload) with `ani.iloader.app` for authentication metadata. Connect saves your Apple Account email and password only in the macOS Keychain or Windows Credential Manager, never in a file and never on an Exia server, so renewals sign in again without asking. Sign out deletes them. Auto-renewal requires a reachable device.
+The version under each button comes from the same release feed as the [website](https://projectexia.com/). Connect downloads the player separately and checks GitHub releases for its own updates. It verifies each download against the release’s SHA256SUMS.txt, and on a Mac also checks the Developer ID signature and notarization before replacing itself. Signing requires an Apple Account and uses [isideload](https://github.com/nab138/isideload) with `ani.iloader.app` for authentication metadata. Connect saves your Apple Account email and password only in the macOS Keychain or Windows Credential Manager, never in a file and never on an Exia server, so renewals sign in again without asking. Sign out deletes them. Auto-renewal requires a reachable device.
 
 To build from source, install Rust and run `cargo run --locked`.
 
