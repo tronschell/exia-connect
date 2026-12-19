@@ -87,7 +87,7 @@ struct Plan {
 }
 pub type PairReply = tokio::sync::oneshot::Sender<Option<String>>;
 const THREE_DAYS: Duration = Duration::from_secs(3 * 86400);
-const POLL: Duration = Duration::from_secs(6 * 3600);
+const POLL: Duration = Duration::from_secs(3600);
 const FRESH: Duration = Duration::from_secs(15 * 60);
 const RENEWAL_STORE: &str = "com.projectexia.connect.renewals";
 

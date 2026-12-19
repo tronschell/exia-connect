@@ -19,7 +19,7 @@ use isideload::auth::apple_account::{TwoFactorCallbackParams, TwoFactorCallbackR
 use std::{
     cmp::Ordering,
     sync::Arc,
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use zeroize::Zeroizing;
 
@@ -43,6 +43,7 @@ pub struct View {
     details: bool,
     releases: Config,
     last_check: Option<Instant>,
+    auto_check: Option<Instant>,
     offline: bool,
     account: bool,
     teams: Vec<String>,
@@ -142,6 +143,8 @@ fn field(
     })
 }
 
+const STALE: Duration = Duration::from_secs(15 * 60);
+
 impl View {
     fn new(tray: bool, cx: &mut Context<Self>) -> Self {
         let auto = service::auto_preference();
@@ -187,6 +190,7 @@ impl View {
             details: false,
             releases: Config::default(),
             last_check: None,
+            auto_check: Some(Instant::now()),
             offline: false,
             account: false,
             teams: vec![],
@@ -238,7 +242,12 @@ impl View {
         let pin = field(window, cx, "Code", false, &pin);
         let subscriptions = vec![
             // Notification permission can change in System Settings while Connect is away.
-            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            cx.observe_window_activation(window, |v, w, cx| {
+                if w.is_window_active() {
+                    v.check_if_stale();
+                }
+                cx.notify();
+            }),
             cx.subscribe_in(&email, window, |v, _, e: &InputEvent, w, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     if v.input().password.read(cx).value().is_empty() {
@@ -368,6 +377,16 @@ impl View {
                 );
                 self.update_fallback = Some((staged.version, url));
             }
+        }
+    }
+    fn check_if_stale(&mut self) {
+        let stale = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() >= STALE);
+        if self.working || !stale(self.last_check) || !stale(self.auto_check) {
+            return;
+        }
+        self.auto_check = Some(Instant::now());
+        if self.send.try_send(Action::Check).is_ok() {
+            self.working = true;
         }
     }
     fn submit(&mut self, action: Action, cx: &mut Context<Self>) {
@@ -1135,7 +1154,7 @@ impl View {
                 "On the device: turn on Developer Mode and trust the signing account",
             ))
             .child(rule().my(px(6.)))
-            .child(line(IconName::Clock, "Checks for new versions every 6 hours"))
+            .child(line(IconName::Clock, "Checks for new versions every hour"))
             .child(line(
                 IconName::RefreshCw,
                 "Renews with 3 days left while the device is connected",
