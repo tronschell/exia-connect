@@ -58,11 +58,11 @@ pub struct Release {
     pub url: String,
 }
 
-fn version(value: &str) -> Result<[u32; 3]> {
-    let mut parts = [0; 3];
+fn version(value: &str) -> Result<[u32; 4]> {
+    let mut parts = [0; 4];
     for (i, component) in value.split('.').enumerate() {
         ensure!(
-            i < 3 && component.bytes().all(|b| b.is_ascii_digit()),
+            i < 4 && component.bytes().all(|b| b.is_ascii_digit()),
             "Unknown version format."
         );
         parts[i] = component.parse().context("Unknown version number.")?;
