@@ -227,16 +227,53 @@ pub async fn reacquire(device: &Device) -> Result<Device> {
 }
 
 #[cfg(target_os = "macos")]
+fn devicectl() -> Result<std::process::Command> {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("DEVELOPER_DIR") {
+        dirs.push(dir.into());
+    }
+    if let Ok(dir) = std::fs::read_link("/var/db/xcode_select_link") {
+        dirs.push(dir);
+    }
+    dirs.push("/Applications/Xcode.app/Contents/Developer".into());
+    for apps in [
+        PathBuf::from("/Applications"),
+        std::env::home_dir()
+            .unwrap_or_default()
+            .join("Applications"),
+    ] {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&apps)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("Xcode") && n.ends_with(".app"))
+            })
+            .collect();
+        found.sort();
+        dirs.extend(
+            found
+                .into_iter()
+                .rev()
+                .map(|p| p.join("Contents/Developer")),
+        );
+    }
+    let dir = dirs
+        .into_iter()
+        .find(|d| d.join("usr/bin/devicectl").is_file())
+        .context("Connect with a cable.")?;
+    let mut command = std::process::Command::new("/usr/bin/xcrun");
+    command.env("DEVELOPER_DIR", dir).arg("devicectl");
+    Ok(command)
+}
+
+#[cfg(target_os = "macos")]
 fn core_device(args: &[&str]) -> Result<serde_json::Value> {
-    use std::process::Command;
-    // Do not trigger the Xcode installer on consumer Macs.
-    ensure!(
-        std::path::Path::new("/Applications/Xcode.app/Contents/Developer/usr/bin/devicectl")
-            .is_file(),
-        "Connect with a cable."
-    );
-    let output = Command::new("/usr/bin/xcrun")
-        .arg("devicectl")
+    let output = devicectl()?
         .args(args)
         .args(["--timeout", "10", "--json-output", "-", "--quiet"])
         .output()?;
@@ -254,9 +291,8 @@ pub async fn transfer(device: &Device, app: &std::path::Path) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     if device.handle.is_none() {
-        let status = std::process::Command::new("/usr/bin/xcrun")
+        let status = devicectl()?
             .args([
-                "devicectl",
                 "device",
                 "install",
                 "app",
