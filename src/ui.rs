@@ -51,6 +51,8 @@ pub struct View {
     account: bool,
     // Apple asked for a code on its own, during a renewal or a saved sign-in.
     prompted: bool,
+    // Put the cursor in the code field the next time the window draws.
+    focus_code: bool,
     teams: Vec<String>,
     team: usize,
     fields: Option<Fields>,
@@ -217,6 +219,7 @@ impl View {
             offline: false,
             account: false,
             prompted: false,
+            focus_code: false,
             teams: vec![],
             team: 0,
             fields: None,
@@ -300,6 +303,7 @@ impl View {
             _pin: enter,
             _subscriptions: subscriptions,
         });
+        self.focus_code = self.challenge.is_some();
         let tray = self.tray;
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -355,6 +359,7 @@ impl View {
                 self.prompted |= !self.account;
                 self.account = true;
                 self.options = false;
+                self.focus_code = true;
                 self.challenge = Some((options, reply));
             }
             Event::PairCode(name, reply) => self.pair = Some((name, reply)),
@@ -1375,7 +1380,11 @@ fn meter(t: Transfer) -> Div {
         .child(stats)
 }
 impl Render for View {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_code) {
+            let code = self.input().code.clone();
+            window.defer(cx, move |w, cx| code.update(cx, |s, cx| s.focus(w, cx)));
+        }
         let mut header = row()
             .gap_4()
             .px_2()
