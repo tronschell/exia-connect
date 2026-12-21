@@ -163,7 +163,7 @@ fn client() -> Result<reqwest::Client> {
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(12))
-        .timeout(Duration::from_secs(300))
+        .read_timeout(Duration::from_secs(30))
         .build()?)
 }
 async fn feed(url: &str, limit: usize) -> Result<Option<Vec<u8>>> {

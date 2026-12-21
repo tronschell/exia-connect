@@ -18,8 +18,9 @@ use gpui_kit::{
 use isideload::auth::apple_account::{TwoFactorCallbackParams, TwoFactorCallbackResponse as Reply};
 use std::{
     cmp::Ordering,
+    collections::HashSet,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use zeroize::Zeroizing;
 
@@ -34,18 +35,22 @@ pub struct View {
     icon: Arc<Image>,
     rows: Vec<Row>,
     scanned: bool,
+    looking: bool,
     fitted_height: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
     // Only keep disconnected devices in memory for the current session.
     disconnected: Vec<Row>,
-    needs_attention: Option<String>,
+    needs_attention: HashSet<String>,
     pending: Option<(Device, Release)>,
     options: bool,
     details: bool,
     releases: Config,
-    last_check: Option<Instant>,
-    auto_check: Option<Instant>,
+    checked: bool,
+    last_check: Option<SystemTime>,
+    auto_check: Option<SystemTime>,
     offline: bool,
     account: bool,
+    // Apple asked for a code on its own, during a renewal or a saved sign-in.
+    prompted: bool,
     teams: Vec<String>,
     team: usize,
     fields: Option<Fields>,
@@ -70,6 +75,7 @@ struct Fields {
     password: Entity<InputState>,
     code: Entity<InputState>,
     pin: Entity<InputState>,
+    _pin: Subscription,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -143,6 +149,21 @@ fn field(
     })
 }
 
+// The Apple TV code. Enter presses Pair.
+fn pin_field(
+    window: &mut Window,
+    cx: &mut Context<View>,
+    text: &str,
+) -> (Entity<InputState>, Subscription) {
+    let pin = field(window, cx, "Code", false, text);
+    let enter = cx.subscribe_in(&pin, window, |v, _, e: &InputEvent, w, cx| {
+        if matches!(e, InputEvent::PressEnter { .. }) {
+            v.submit_pin(w, cx);
+        }
+    });
+    (pin, enter)
+}
+
 const STALE: Duration = Duration::from_secs(15 * 60);
 
 impl View {
@@ -182,17 +203,20 @@ impl View {
             )),
             rows: vec![],
             scanned: false,
+            looking: true,
             fitted_height: Default::default(),
             disconnected: vec![],
-            needs_attention: None,
+            needs_attention: HashSet::new(),
             pending: None,
             options: false,
             details: false,
             releases: Config::default(),
+            checked: false,
             last_check: None,
-            auto_check: Some(Instant::now()),
+            auto_check: Some(SystemTime::now()),
             offline: false,
             account: false,
+            prompted: false,
             teams: vec![],
             team: 0,
             fields: None,
@@ -239,7 +263,7 @@ impl View {
         });
         let password = field(window, cx, "Password", true, password.as_str());
         let code = field(window, cx, "Verification code", true, &code);
-        let pin = field(window, cx, "Code", false, &pin);
+        let (pin, enter) = pin_field(window, cx, &pin);
         let subscriptions = vec![
             // Notification permission can change in System Settings while Connect is away.
             cx.observe_window_activation(window, |v, w, cx| {
@@ -273,6 +297,7 @@ impl View {
             password,
             code,
             pin,
+            _pin: enter,
             _subscriptions: subscriptions,
         });
         let tray = self.tray;
@@ -296,49 +321,64 @@ impl View {
             Event::Devices(rows, warning) => {
                 self.warning = warning;
                 self.disconnected.append(&mut self.rows);
-                self.disconnected
-                    .retain(|old| !rows.iter().any(|r| r.device.id() == old.device.id()));
+                // A TV on its pairing screen gets its real identity once it's paired.
+                self.disconnected.retain(|old| {
+                    !old.device.pairing()
+                        && !rows.iter().any(|r| r.device.id() == old.device.id())
+                });
                 self.rows = rows;
                 self.scanned = true;
+                self.looking = false;
             }
             Event::Releases(releases, ok) => {
                 self.offline = !ok;
                 self.releases = releases;
+                self.checked = true;
                 if ok {
-                    self.last_check = Some(Instant::now());
+                    self.last_check = Some(SystemTime::now());
                 }
             }
             Event::Signing(teams, index, choose) => {
                 self.disconnected.clear();
                 self.rows.clear();
-                self.needs_attention = None;
+                self.looking = true;
+                self.needs_attention.clear();
+                self.error = None;
                 self.account = false;
+                self.prompted = false;
                 self.teams = teams;
                 self.team = index;
                 self.options = choose;
                 self.pending = None;
             }
             Event::Challenge(options, reply) => {
+                self.prompted |= !self.account;
                 self.account = true;
                 self.options = false;
                 self.challenge = Some((options, reply));
             }
             Event::PairCode(name, reply) => self.pair = Some((name, reply)),
             Event::Progress(id, text, n) => {
-                if self.needs_attention.as_ref() == Some(&id) {
-                    self.needs_attention = None;
+                if self.needs_attention.remove(&id) {
+                    self.error = None;
                 }
+                self.dismiss_prompt();
                 crate::tray::busy(true);
                 self.working = true;
                 self.progress = Some((id, text, n));
             }
-            Event::Message(m) => self.message = Some(m),
-            Event::Failed(e) => {
-                if let Some((id, _, _)) = &self.progress {
-                    self.needs_attention = Some(id.clone());
+            // Update All goes on with the next device. Show this one as finished right away.
+            Event::Installed(id, build, expires) => {
+                if let Some(row) = self.rows.iter_mut().find(|r| r.device.id() == id) {
+                    row.installed = Some(build);
+                    row.expires = Some(expires);
                 }
-                self.error = Some(e);
             }
+            Event::Attention(id) => {
+                self.needs_attention.insert(id);
+            }
+            Event::Message(m) => self.message = Some(m),
+            Event::Failed(e) => self.error = Some(e),
             Event::Done => {
                 crate::tray::busy(false);
                 self.working = false;
@@ -346,6 +386,7 @@ impl View {
                 self.batch = None;
                 self.challenge = None;
                 self.pair = None;
+                self.dismiss_prompt();
             }
             Event::UpdateReady(staged) => {
                 self.update_fallback = None;
@@ -354,6 +395,12 @@ impl View {
             Event::UpdateFailed(version, url) => self.update_fallback = Some((version, url)),
         }
         self.refresh_tray();
+    }
+    // Return to the devices once a code Apple asked for on its own is answered or timed out.
+    fn dismiss_prompt(&mut self) {
+        if std::mem::take(&mut self.prompted) {
+            self.account = false;
+        }
     }
     // Replace Connect only between tasks, never during an install, a renewal or a sign-in.
     fn apply_update(&mut self, cx: &mut Context<Self>) {
@@ -380,11 +427,11 @@ impl View {
         }
     }
     fn check_if_stale(&mut self) {
-        let stale = |t: Option<Instant>| t.is_none_or(|t| t.elapsed() >= STALE);
+        let stale = |t: Option<SystemTime>| t.is_none_or(|t| service::since(t) >= STALE);
         if self.working || !stale(self.last_check) || !stale(self.auto_check) {
             return;
         }
-        self.auto_check = Some(Instant::now());
+        self.auto_check = Some(SystemTime::now());
         if self.send.try_send(Action::Check).is_ok() {
             self.working = true;
         }
@@ -426,10 +473,11 @@ impl View {
             .iter()
             .filter(|e| e.installed.is_some() && !e.device.pairing())
             .filter_map(|e| {
-                let (label, blocked, ..) = self.row_status(e);
+                let (label, blocked, _, _, days) = self.row_status(e);
                 let r = self.releases.for_device(&e.device)?;
-                (!blocked && matches!(label, "Update" | "Renew"))
-                    .then(|| (e.device.clone(), r.clone()))
+                // With Auto-renew off, Renew is offered every day. Only count it when it's due.
+                let due = label == "Update" || (label == "Renew" && days.is_none_or(|n| n <= 3));
+                (!blocked && due).then(|| (e.device.clone(), r.clone()))
             })
             .collect()
     }
@@ -466,12 +514,19 @@ impl View {
         if let Some((_, reply)) = self.pair.take() {
             let _ = reply.send(code);
         }
-        let pin = field(window, cx, "Code", false, "");
+        let (pin, enter) = pin_field(window, cx, "");
         if let Some(f) = self.fields.as_mut() {
             f.pin = pin;
+            f._pin = enter;
         }
         self.error = None;
         cx.notify();
+    }
+    fn submit_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pair.is_some() {
+            let code = self.input().pin.read(cx).value().trim().to_owned();
+            self.send_code(Some(code), window, cx);
+        }
     }
     fn pair_panel(&self, cx: &mut Context<Self>) -> Div {
         let name = self.pair.as_ref().map(|(n, _)| n.clone()).unwrap_or_default();
@@ -480,10 +535,10 @@ impl View {
             .child(title("Pair Apple TV"))
             .child(caption(format!("Enter the code shown on {name}.")))
             .child(Input::new(&self.input().pin).large().aria_label("Code"))
-            .child(primary("pair-code", "Pair").on_click(cx.listener(|v, _, w, cx| {
-                let code = v.input().pin.read(cx).value().trim().to_owned();
-                v.send_code(Some(code), w, cx)
-            })))
+            .child(
+                primary("pair-code", "Pair")
+                    .on_click(cx.listener(|v, _, w, cx| v.submit_pin(w, cx))),
+            )
             .child(
                 secondary("pair-cancel", "Cancel")
                     .on_click(cx.listener(|v, _, w, cx| v.send_code(None, w, cx))),
@@ -676,6 +731,7 @@ impl View {
                     v.input().code.update(cx, |s, cx| s.set_value("", window, cx));
                     v.answer(Reply::Abort, cx);
                     v.account = false;
+                    v.prompted = false;
                     v.pending = None;
                     v.refresh_tray();
                     v.error = None;
@@ -691,7 +747,9 @@ impl View {
         }
         let mut blocked = self.working || available.is_none();
         let mut label = if available.is_none() {
-            if d.tv && self.releases.tv_missing {
+            if !self.checked {
+                "Checking…"
+            } else if d.tv && self.releases.tv_missing {
                 "No tvOS release"
             } else {
                 "Check failed"
@@ -753,7 +811,7 @@ impl View {
                 } else {
                     "Sign in to install"
                 }
-            } else if self.needs_attention.as_deref() == Some(d.id()) {
+            } else if self.needs_attention.contains(d.id()) {
                 "Needs attention"
             } else if latest || (label == "Renew" && days.is_some_and(|n| n > 3)) {
                 "Up to date"
@@ -879,7 +937,7 @@ impl View {
             .px_5()
             .py_1();
         if self.rows.is_empty() {
-            let label = if self.last_check.is_none() && !self.offline {
+            let label = if self.looking {
                 "Looking for devices…"
             } else {
                 "Connect your device"
@@ -949,7 +1007,7 @@ impl View {
         } else if self.last_check.is_none() || (self.working && self.progress.is_none()) {
             "Checking…".to_owned()
         } else {
-            match self.last_check.unwrap().elapsed().as_secs() / 60 {
+            match self.last_check.unwrap().elapsed().unwrap_or_default().as_secs() / 60 {
                 0 => "Last checked just now".to_owned(),
                 n @ 1..60 => format!("Last checked {n} min ago"),
                 n => format!("Last checked {} h ago", n / 60),
@@ -1166,7 +1224,7 @@ impl View {
                 secondary("quit", "Quit Exia Connect")
                     .small()
                     .icon(IconName::Power)
-                    .disabled(self.working)
+                    .disabled(self.progress.is_some())
                     .on_click(|_, _, cx| cx.quit()),
             )
             .child(
@@ -1445,8 +1503,9 @@ pub fn launch(hidden: bool, cx: &mut App) {
                         view.update(cx, |v, cx| v.update_all(cx));
                     }
                     crate::tray::Request::Quit => {
+                        // A sign-in or a check can wait for minutes. Only an install holds Quit back.
                         let shell = cx.global::<Shell>();
-                        if !shell.view.read(cx).working {
+                        if shell.view.read(cx).progress.is_none() {
                             cx.quit();
                         }
                     }
