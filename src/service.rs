@@ -303,12 +303,10 @@ impl Service {
     }
     async fn scan(&mut self, background: bool) {
         let mut rows = vec![];
-        let mut warning = None;
         let mut due = vec![];
         let mut renewing = vec![];
-        match device::list().await {
+        let warning = match device::list().await {
             Ok(found) => {
-                warning = found.locked;
                 for d in found.devices {
                     let mut blocked = false;
                     let mut installed = None;
@@ -379,9 +377,10 @@ impl Service {
                         blocked,
                     });
                 }
+                found.locked
             }
-            Err(e) => warning = Some(e.to_string()),
-        }
+            Err(e) => Some(e.to_string()),
+        };
         self.send(Event::Devices(rows, warning));
         self.notices
             .due(&renewing, self.auto && self.signer.is_some());
