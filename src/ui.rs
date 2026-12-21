@@ -976,6 +976,8 @@ impl View {
                     ("Download", "Download Exia for Mac")
                 } else if self.releases.mac_missing {
                     ("No Mac release", "No Mac release")
+                } else if !self.checked {
+                    ("Checking…", "Checking for a Mac release")
                 } else {
                     ("Check failed", "Mac release check failed")
                 };
