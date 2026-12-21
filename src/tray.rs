@@ -20,6 +20,8 @@ unsafe extern "C" {
     fn connect_window_lean(handle: *mut c_void);
     fn connect_release_memory();
     fn connect_wait_exit(pid: u32, ms: u32) -> i32;
+    #[cfg(windows)]
+    fn connect_only(show: i32) -> i32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +86,11 @@ pub fn release_memory() {
 }
 pub fn wait_exit(pid: u32, ms: u32) -> bool {
     unsafe { connect_wait_exit(pid, ms) != 0 }
+}
+// macOS brings the running copy forward by itself. On Windows a second launch hands over here.
+#[cfg(windows)]
+pub fn only(show: bool) -> bool {
+    unsafe { connect_only(show as i32) != 0 }
 }
 pub fn busy(value: bool) {
     unsafe { connect_tray_busy(value as i32) }

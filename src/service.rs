@@ -18,7 +18,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use zeroize::Zeroizing;
 
@@ -67,6 +67,8 @@ pub enum Event {
     Challenge(TwoFactorCallbackParams, Challenge),
     PairCode(String, PairReply),
     Progress(String, String, Option<Transfer>),
+    Installed(String, (String, String), SystemTime),
+    Attention(String),
     Message(String),
     Failed(String),
     Done,
@@ -83,13 +85,19 @@ struct Receipt {
 }
 struct Plan {
     receipt: Receipt,
-    next_attempt: Option<Instant>,
+    next_attempt: Option<SystemTime>,
 }
 pub type PairReply = tokio::sync::oneshot::Sender<Option<String>>;
 const THREE_DAYS: Duration = Duration::from_secs(3 * 86400);
 const POLL: Duration = Duration::from_secs(3600);
 const FRESH: Duration = Duration::from_secs(15 * 60);
 const RENEWAL_STORE: &str = "com.projectexia.connect.renewals";
+
+// Time by the clock. Instant stands still while a Mac sleeps, so an overnight
+// sleep would look like a minute. A clock set back counts as time passed.
+pub fn since(t: SystemTime) -> Duration {
+    t.elapsed().unwrap_or(Duration::MAX)
+}
 
 fn receipt_key(bundle: &str, d: &Device) -> String {
     Sha256::digest(format!("{bundle}/{}", d.id()))
@@ -118,10 +126,11 @@ fn save(bundle: &str, d: &Device, r: Option<&Receipt>) -> bool {
 struct Service {
     out: Sender<Event>,
     signer: Option<Account>,
-    signed_at: Option<Instant>,
-    retry_restore: Option<(u64, Instant)>,
+    signed_at: Option<SystemTime>,
+    retry_restore: Option<(u64, SystemTime)>,
     current: Config,
-    last_check: Option<Instant>,
+    last_check: Option<SystemTime>,
+    online: bool,
     plans: HashMap<String, Plan>,
     auto: bool,
     updating: Option<String>,
@@ -164,6 +173,7 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
                 out,
                 current: Config::default(),
                 last_check: None,
+                online: false,
                 plans: HashMap::new(),
                 updating: None,
                 update_failed: Arc::new(AtomicBool::new(false)),
@@ -189,6 +199,11 @@ impl Service {
     fn send(&self, event: Event) {
         let _ = self.out.try_send(event);
     }
+    fn report(&self, e: &anyhow::Error) {
+        if !e.is::<account::Canceled>() {
+            self.send(Event::Failed(crate::friendly::message(e)));
+        }
+    }
     async fn run(&mut self, inbox: Receiver<Action>) {
         let mut timer = tokio::time::interval(Duration::from_secs(12));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -197,15 +212,15 @@ impl Service {
                 biased;
                 request=inbox.recv()=>{
                     let Ok(action)=request else {break};
-                    if let Err(e)=self.handle(action).await {self.send(Event::Failed(crate::friendly::message(&e)));}
+                    if let Err(e)=self.handle(action).await {self.report(&e);}
                     self.send(Event::Done);
                     timer.reset();
                 },
                 _=timer.tick()=>{
-                    let retry=if self.current.ios.is_none(){Duration::from_secs(300)}else{POLL};
-                    if self.last_check.is_none_or(|t|t.elapsed()>=retry) {self.check().await;}
-                    if self.signer.is_none() && self.retry_restore.is_some_and(|(_, t)| Instant::now() >= t) {
-                        if let Err(e) = self.restore().await {self.send(Event::Failed(crate::friendly::message(&e)));}
+                    let retry=if self.online{POLL}else{Duration::from_secs(300)};
+                    if self.last_check.is_none_or(|t|since(t)>=retry) {self.check().await;}
+                    if self.signer.is_none() && self.retry_restore.is_some_and(|(_, t)| SystemTime::now() >= t) {
+                        if let Err(e) = self.restore().await {self.report(&e);}
                         self.send(Event::Done);
                     }
                     self.scan(true).await;
@@ -229,7 +244,8 @@ impl Service {
         if let Ok(update) = desktop {
             self.update_connect(update);
         }
-        self.last_check = Some(Instant::now());
+        self.last_check = Some(SystemTime::now());
+        self.online = ios.is_ok();
         let ok = matches!(ios, Ok(Some(_)));
         // A 404 means the platform has no published download. Preserve the last
         // known good release only on a transient network or validation error.
@@ -287,12 +303,11 @@ impl Service {
     }
     async fn scan(&mut self, background: bool) {
         let mut rows = vec![];
-        let mut warning = None;
         let mut due = vec![];
         let mut renewing = vec![];
-        match device::list().await {
-            Ok(devices) => {
-                for d in devices {
+        let warning = match device::list().await {
+            Ok(found) => {
+                for d in found.devices {
                     let mut blocked = false;
                     let mut installed = None;
                     let mut expires = None;
@@ -304,6 +319,15 @@ impl Service {
                         match d.installed(&bundle).await {
                             Ok(found) => {
                                 installed = found;
+                                // Exia was deleted from this device, so nothing is left to remind about.
+                                if installed.is_none()
+                                    && !self.plans.contains_key(id)
+                                    && self.notices.knows(&d)
+                                    && saved(&bundle, &d).is_some()
+                                {
+                                    save(&bundle, &d, None);
+                                    self.notices.forget(&d);
+                                }
                                 if installed.is_some()
                                     && !self.plans.contains_key(id)
                                     && let Some(receipt) = saved(&bundle, &d)
@@ -328,7 +352,7 @@ impl Service {
                                         }
                                         if background
                                             && self.auto
-                                            && plan.next_attempt.is_none_or(|t| Instant::now() >= t)
+                                            && plan.next_attempt.is_none_or(|t| SystemTime::now() >= t)
                                             && r.expires
                                                 .duration_since(SystemTime::now())
                                                 .unwrap_or_default()
@@ -353,20 +377,23 @@ impl Service {
                         blocked,
                     });
                 }
+                found.locked
             }
-            Err(e) => warning = Some(e.to_string()),
-        }
+            Err(e) => Some(e.to_string()),
+        };
         self.send(Event::Devices(rows, warning));
         self.notices
             .due(&renewing, self.auto && self.signer.is_some());
         for (d, r) in due {
             if let Err(e) = self.install(&d, &r.version, Some(r.expires)).await {
                 if let Some(plan) = self.plans.get_mut(d.id()) {
-                    plan.next_attempt = Some(Instant::now() + Duration::from_secs(3600));
+                    plan.next_attempt = Some(SystemTime::now() + Duration::from_secs(3600));
                 }
-                let reason = crate::friendly::message(&e);
-                self.notices.failed(&d, &reason);
-                self.send(Event::Failed(format!("{} couldn’t renew. {reason}", d.name)));
+                if !e.is::<account::Canceled>() {
+                    let reason = crate::friendly::message(&e);
+                    self.notices.failed(&d, &reason);
+                    self.send(Event::Failed(format!("{} couldn’t renew. {reason}", d.name)));
+                }
             }
             self.send(Event::Done);
         }
@@ -400,7 +427,7 @@ impl Service {
         }
         self.send(Event::Signing(teams, account.team_index(), choose));
         self.signer = Some(account);
-        self.signed_at = Some(Instant::now());
+        self.signed_at = Some(SystemTime::now());
         self.retry_restore = None;
         self.plans.clear();
         self.scan(false).await;
@@ -412,33 +439,43 @@ impl Service {
             return Ok(());
         };
         if let Err(e) = self.sign_in(saved.email, saved.password, saved.team).await {
-            let tries = self.retry_restore.map_or(1, |(n, _)| n + 1);
-            self.retry_restore =
-                (tries < 4).then(|| (tries, Instant::now() + Duration::from_secs(900 * tries)));
+            let tries = self.retry_restore.take().map_or(0, |(n, _)| n);
+            if !e.is::<account::Canceled>() {
+                // Without a connection the sign-in wasn't refused, so it doesn't use up a try.
+                self.check().await;
+                let (tries, wait) = if self.online { (tries + 1, 900 * (tries + 1)) } else { (tries, 300) };
+                self.retry_restore =
+                    (tries < 4).then(|| (tries, SystemTime::now() + Duration::from_secs(wait)));
+            }
             return Err(e);
         }
         Ok(())
     }
     // Apple's developer session expires, so renewals start from a fresh sign-in.
-    async fn freshen(&mut self, d: &Device) {
-        if self.signed_at.is_some_and(|t| t.elapsed() < FRESH) {
-            return;
+    async fn freshen(&mut self, d: &Device) -> Result<()> {
+        if self.signed_at.is_some_and(|t| since(t) < FRESH) {
+            return Ok(());
         }
         let Some(current) = self.signer.as_ref() else {
-            return;
+            return Ok(());
         };
         let Some(saved) =
             account::saved_sign_in().filter(|s| s.email.eq_ignore_ascii_case(current.email()))
         else {
-            return;
+            return Ok(());
         };
         let team = current.team_id().to_owned();
         self.send(Event::Progress(d.id.clone(), "Signing in…".into(), None));
-        if let Ok(mut account) = self.login(saved.email, saved.password).await
-            && account.select_team(&team)
-        {
-            self.signer = Some(account);
-            self.signed_at = Some(Instant::now());
+        match self.login(saved.email, saved.password).await {
+            Ok(mut account) => {
+                if account.select_team(&team) {
+                    self.signer = Some(account);
+                    self.signed_at = Some(SystemTime::now());
+                }
+                Ok(())
+            }
+            Err(e) if e.is::<account::Canceled>() => Err(e),
+            Err(_) => Ok(()),
         }
     }
     async fn install(
@@ -447,11 +484,29 @@ impl Service {
         r: &Release,
         renewing: Option<SystemTime>,
     ) -> Result<()> {
+        let result = self.put(d, r, renewing).await;
+        match &result {
+            Ok(expires) => self.send(Event::Installed(
+                d.id.clone(),
+                (r.version.clone(), r.build.clone()),
+                *expires,
+            )),
+            Err(e) if e.is::<account::Canceled>() => (),
+            Err(_) => self.send(Event::Attention(d.id.clone())),
+        }
+        result.map(|_| ())
+    }
+    async fn put(
+        &mut self,
+        d: &Device,
+        r: &Release,
+        renewing: Option<SystemTime>,
+    ) -> Result<SystemTime> {
         ensure!(
             renewing.is_some() || self.current.for_device(d) == Some(r),
             "Release changed. Check again."
         );
-        self.freshen(d).await;
+        self.freshen(d).await?;
         let signer = self.signer.as_mut().context("Sign in to continue.")?;
         let out = self.out.clone();
         let expires = installer::install(d, r, signer, renewing, |title, transfer| {
@@ -476,7 +531,7 @@ impl Service {
                 "Installed. Renewal history is available for this session only.".into(),
             ));
         }
-        Ok(())
+        Ok(expires)
     }
     async fn handle(&mut self, action: Action) -> Result<()> {
         match action {
@@ -484,7 +539,13 @@ impl Service {
                 self.check().await;
                 self.scan(false).await;
             }
-            Action::Restore => self.restore().await?,
+            Action::Restore => {
+                // Know the releases first, or every device reads as a failed check until the next one.
+                if self.last_check.is_none() {
+                    self.check().await;
+                }
+                self.restore().await?
+            }
             Action::Login(email, password, pending) => {
                 let team = account::saved_sign_in()
                     .filter(|s| s.email.eq_ignore_ascii_case(&email))
@@ -548,6 +609,9 @@ impl Service {
                         continue;
                     }
                     if let Err(e) = self.install(&d, &r, None).await {
+                        if e.is::<account::Canceled>() {
+                            break;
+                        }
                         failed.push(format!(
                             "{} couldn’t update. {}",
                             d.name,

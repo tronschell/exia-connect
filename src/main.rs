@@ -38,6 +38,10 @@ fn main() -> Result<()> {
         }
     }
     let hidden = !setup && std::env::args().any(|a| a == "--hidden");
+    #[cfg(windows)]
+    if !setup && !tray::only(!hidden) {
+        return Ok(());
+    }
     if !setup {
         isideload::init().map_err(|_| anyhow::anyhow!("Could not initialize device support."))?;
     }

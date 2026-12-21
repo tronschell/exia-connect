@@ -10,6 +10,8 @@
 
 #define EXIA_TRAY_MSG (WM_APP + 0x375)
 #define EXIA_NOTIFY_MSG (WM_APP + 0x376)
+#define EXIA_SHOW_MSG (WM_APP + 0x377)
+#define EXIA_TRAY_CLASS L"ExiaConnectTray"
 static UINT taskbar_created;
 static NOTIFYICONDATAW icon;
 static BOOL busy, added, offer_update;
@@ -87,6 +89,9 @@ static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         }
         HeapFree(GetProcessHeap(), 0, note);
         return 0;
+    } else if (msg == EXIA_SHOW_MSG) {
+        connect_tray_request(1);
+        return 0;
     } else if (msg == EXIA_TRAY_MSG) {
         if (lp == NIN_BALLOONUSERCLICK) {
             connect_tray_request(1);
@@ -144,7 +149,7 @@ int connect_tray_start(void) {
     WNDCLASSW type = {0};
     type.lpfnWndProc = tray_proc;
     type.hInstance = GetModuleHandleW(NULL);
-    type.lpszClassName = L"ExiaConnectTray";
+    type.lpszClassName = EXIA_TRAY_CLASS;
     if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
     tray_window = CreateWindowExW(WS_EX_TOOLWINDOW, type.lpszClassName, L"Exia Connect", WS_POPUP,
                                   0, 0, 0, 0, NULL, NULL, type.hInstance, NULL);
@@ -216,6 +221,24 @@ int connect_start_link(const wchar_t* exe) {
     if(folder)CoTaskMemFree(folder);
     if(SUCCEEDED(init))CoUninitialize();
     return SUCCEEDED(hr);
+}
+// One Connect per person. Opening it again shows the window of the one in the tray.
+int connect_only(int show) {
+    for (int tries = 0; tries < 50; tries++) {
+        // Held until this process ends, so the next launch finds it.
+        HANDLE only = CreateMutexW(NULL, FALSE, L"Local\\com.projectexia.connect");
+        if (!only || GetLastError() != ERROR_ALREADY_EXISTS) return 1;
+        CloseHandle(only);
+        HWND running = FindWindowW(EXIA_TRAY_CLASS, NULL);
+        if (running) {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(running, &owner);
+            AllowSetForegroundWindow(owner);
+            if (!show || PostMessageW(running, EXIA_SHOW_MSG, 0, 0)) return 0;
+        }
+        Sleep(100);
+    }
+    return 1;
 }
 int connect_wait_exit(unsigned long pid, unsigned long ms) {
     HANDLE process=OpenProcess(SYNCHRONIZE,FALSE,(DWORD)pid);

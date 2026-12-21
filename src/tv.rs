@@ -103,6 +103,9 @@ impl Record {
 pub fn log(step: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("exia-connect-tv.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -344,7 +347,15 @@ async fn connect<S: RsdService>(device: &Device) -> Result<S> {
                 .find(|r| r.key == link.key)
                 .context("Pair your Apple TV again.")?;
             cache.remove(&link.key);
-            cache.insert(link.key.clone(), open(link.addr, &mut record.file()?).await?);
+            let tunnel = open(link.addr, &mut record.file()?).await?;
+            // The TV may have updated tvOS since it was paired.
+            if let Some((udid, os)) = described(&tunnel)
+                && udid == record.udid
+                && os != record.os
+            {
+                let _ = save(&Record { os, ..record });
+            }
+            cache.insert(link.key.clone(), tunnel);
         }
         let t = cache.get_mut(&link.key).context("Pair your Apple TV again.")?;
         if let Ok(Ok(service)) =
@@ -466,7 +477,7 @@ where
     enrich(record, addr.unwrap_or(SocketAddr::new(link.addr.ip(), 49152))).await
 }
 
-async fn details(t: &mut Tunnel) -> Result<(String, String)> {
+fn described(t: &Tunnel) -> Option<(String, String)> {
     let prop = |k: &str| {
         t.rsd
             .properties
@@ -474,11 +485,15 @@ async fn details(t: &mut Tunnel) -> Result<(String, String)> {
             .and_then(plist::Value::as_string)
             .map(str::to_owned)
     };
-    if let (Some(udid), Some(os)) = (
-        prop("UniqueDeviceID"),
-        prop("OSVersion").or(prop("ProductVersion")),
-    ) {
-        return Ok((udid, os));
+    Some((
+        prop("UniqueDeviceID")?,
+        prop("OSVersion").or(prop("ProductVersion"))?,
+    ))
+}
+
+async fn details(t: &mut Tunnel) -> Result<(String, String)> {
+    if let Some(found) = described(t) {
+        return Ok(found);
     }
     let mut lockdown = timeout(
         Duration::from_secs(10),

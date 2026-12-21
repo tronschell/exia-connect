@@ -196,6 +196,10 @@ impl Notices {
         }
         self.save();
     }
+    pub fn knows(&self, d: &Device) -> bool {
+        let key = key(d);
+        self.store.devices.iter().any(|k| k.key == key)
+    }
     pub fn forget(&mut self, d: &Device) {
         let key = key(d);
         let before = self.store.devices.len();
@@ -286,9 +290,9 @@ impl Notices {
                 continue;
             }
             fresh.push(id);
-            newest.get_or_insert(r.version.clone());
             for k in mine {
-                if matches!(r.compare(&k.version, &k.build), Ok(Order::Greater)) && !behind.contains(&k.name) {
+                if matches!(r.compare(&k.version, &k.build), Ok(Order::Greater)) {
+                    newest.get_or_insert(r.version.clone());
                     behind.push(k.name.clone());
                 }
             }

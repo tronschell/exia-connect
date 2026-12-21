@@ -127,7 +127,13 @@ async fn inspect(raw: UsbmuxdDevice) -> Result<Option<Device>> {
     }))
 }
 
-pub async fn list() -> Result<Vec<Device>> {
+// `locked` is what to do about a device on a cable that hasn't trusted this computer yet.
+pub struct Found {
+    pub devices: Vec<Device>,
+    pub locked: Option<String>,
+}
+
+pub async fn list() -> Result<Found> {
     let service = if cfg!(windows) {
         "Open Apple Devices for Windows, connect by USB, unlock and tap Trust."
     } else {
@@ -151,16 +157,24 @@ pub async fn list() -> Result<Vec<Device>> {
     let mut work = tokio::task::JoinSet::new();
     for d in found {
         if matches!(d.connection_type, Connection::Usb | Connection::Network(_)) {
-            work.spawn(async move { timeout(Duration::from_secs(6), inspect(d)).await });
+            work.spawn(async move {
+                let cable = d.connection_type == Connection::Usb;
+                (cable, timeout(Duration::from_secs(6), inspect(d)).await)
+            });
         }
     }
     let mut devices = Vec::new();
     let mut blocked = false;
+    let mut locked = false;
     while let Some(result) = work.join_next().await {
         match result {
-            Ok(Ok(Ok(Some(device)))) => devices.push(device),
-            Ok(Ok(Ok(None))) => (),
-            _ => blocked = true,
+            Ok((_, Ok(Ok(Some(device))))) => devices.push(device),
+            Ok((_, Ok(Ok(None)))) => (),
+            Ok((cable, _)) => {
+                blocked = true;
+                locked |= cable;
+            }
+            Err(_) => blocked = true,
         }
     }
     #[cfg(target_os = "macos")]
@@ -215,12 +229,16 @@ pub async fn list() -> Result<Vec<Device>> {
     if devices.is_empty() && blocked {
         bail!(service)
     }
-    Ok(devices)
+    Ok(Found {
+        devices,
+        locked: locked.then(|| service.to_owned()),
+    })
 }
 
 pub async fn reacquire(device: &Device) -> Result<Device> {
     list()
         .await?
+        .devices
         .into_iter()
         .find(|d| d.id() == device.id())
         .context("Your selected device disconnected. Unlock it, reconnect and try again.")

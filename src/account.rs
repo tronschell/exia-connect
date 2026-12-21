@@ -20,7 +20,14 @@ use isideload::{
         storage::SideloadingStorage,
     },
 };
-use std::{path::Path, time::SystemTime};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
+};
 use zeroize::Zeroizing;
 
 pub struct Account {
@@ -86,6 +93,16 @@ pub fn forget_sign_in() -> bool {
         .is_ok()
 }
 
+// The person closed the verification step. Nothing went wrong, so nothing is reported.
+#[derive(Debug)]
+pub struct Canceled;
+impl std::fmt::Display for Canceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sign-in canceled.")
+    }
+}
+impl std::error::Error for Canceled {}
+
 impl Account {
     pub async fn login(
         email: String,
@@ -95,16 +112,29 @@ impl Account {
         let provider = RemoteV3AnisetteProvider::default_provider()
             .map_err(|_| anyhow::anyhow!("Signing service unavailable."))?
             .set_storage(keyring());
+        let canceled = Arc::new(AtomicBool::new(false));
+        let flag = canceled.clone();
         let mut account = AppleAccount::builder(&email)
             .anisette_provider(provider)
             .err_429_retries(None)
             .login(&secret, move |options: TwoFactorCallbackParams| {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 request(options, tx);
-                async move { Ok(rx.await.unwrap_or(TwoFactorCallbackResponse::Abort)) }
+                let flag = flag.clone();
+                async move {
+                    let reply = rx.await.unwrap_or(TwoFactorCallbackResponse::Abort);
+                    flag.store(
+                        matches!(reply, TwoFactorCallbackResponse::Abort),
+                        Ordering::Relaxed,
+                    );
+                    Ok(reply)
+                }
             })
             .await
             .map_err(|_| {
+                if canceled.load(Ordering::Relaxed) {
+                    return anyhow::Error::new(Canceled);
+                }
                 anyhow::anyhow!(
                     "Couldn’t sign in. Check your account, verification code and network."
                 )

@@ -237,10 +237,12 @@ fn install() -> Result<PathBuf> {
             }
             return Ok(location);
         }
-        ensure!(
-            !previous.try_exists()?,
-            "A previous installation is awaiting recovery."
-        );
+        // The installed copy matches its receipt, so a leftover from an interrupted
+        // update is no longer needed and must not block every later one.
+        if previous.try_exists()? {
+            fs::remove_dir_all(&previous)
+                .context("Move .exia-connect-previous out of your app folder and retry.")?;
+        }
         fs::rename(&location, &previous).context("Quit Exia Connect and retry.")?;
     }
     if let Err(e) = fs::rename(&fresh, &location) {
