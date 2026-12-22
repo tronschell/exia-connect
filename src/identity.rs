@@ -25,6 +25,7 @@ impl Default for Settings {
         Self {
             servers: [
                 DEFAULT_ANISETTE_V3_URL,
+                "https://exia-identity.fly.dev",
                 "https://ani.sidestore.io",
                 "https://mac-ani.jkcoxson.com",
             ]

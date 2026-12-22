@@ -18,7 +18,11 @@ from pathlib import Path
 
 from websockets.sync.client import connect
 
-SERVERS = ["https://ani.iloader.app", "https://ani.sidestore.io"]
+SERVERS = [
+    "https://ani.iloader.app",
+    "https://exia-identity.fly.dev",
+    "https://ani.sidestore.io",
+]
 MAC = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 AGENT = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
 REFUSED = {-29004, -22410}
