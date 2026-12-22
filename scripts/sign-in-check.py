@@ -13,6 +13,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -118,7 +119,29 @@ def sign_in(machine):
     return status.get("ec"), status.get("em")
 
 
-def main():
+def check(server, urls):
+    for attempt in range(1, TRIES + 1):
+        code, text = sign_in(identity(server, urls))
+        if code in WRONG_ACCOUNT:
+            print(f"{server}: works, attempt {attempt}")
+            return None
+        if code not in REFUSED:
+            return f"{server}: Apple gave a new answer: {code} {text}"
+    return f"{server}: Apple refused {TRIES} machine identities ({code})"
+
+
+def steady(work, *arguments):
+    for wait in (20, 60, 0):
+        try:
+            return work(*arguments)
+        except Exception as error:
+            if not wait:
+                raise
+            print(f"Trying again in {wait} s: {error or type(error).__name__}")
+            time.sleep(wait)
+
+
+def addresses():
     root = curl("https://www.apple.com/appleca/AppleIncRootCertificate.cer")
     convert = ["openssl", "x509", "-inform", "der", "-out", str(CA)]
     subprocess.run(convert, input=root, check=True)
@@ -126,22 +149,19 @@ def main():
         "https://gsa.apple.com/grandslam/GsService2/lookup",
         headers={"X-Mme-Client-Info": MAC, "User-Agent": AGENT},
     )
-    urls = plistlib.loads(bag)["urls"]
+    return plistlib.loads(bag)["urls"]
+
+
+def main():
+    urls = steady(addresses)
     problems = []
     for server in SERVERS:
         try:
-            for attempt in range(1, TRIES + 1):
-                code, text = sign_in(identity(server, urls))
-                if code not in REFUSED:
-                    break
-            if code in WRONG_ACCOUNT:
-                print(f"{server}: works, attempt {attempt}")
-            elif code in REFUSED:
-                problems.append(f"{server}: Apple refused {TRIES} machine identities ({code})")
-            else:
-                problems.append(f"{server}: Apple gave a new answer: {code} {text}")
+            problem = steady(check, server, urls)
         except Exception as error:
-            problems.append(f"{server}: {error or type(error).__name__}")
+            problem = f"{server}: {error or type(error).__name__}"
+        if problem:
+            problems.append(problem)
     for problem in problems:
         print(f"::error title=Apple sign-in::{problem}")
     sys.exit(bool(problems))
