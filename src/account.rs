@@ -2,7 +2,8 @@ use crate::device::Device;
 use crate::release::BASE;
 use anyhow::{Context, Result, ensure};
 use isideload::{
-    anisette::remote_v3::RemoteV3AnisetteProvider,
+    SideloadError,
+    anisette::remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider},
     auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
     dev::developer_session::{
         DeveloperSession, DeveloperTeam, DevicesApi, TeamsApi,
@@ -40,6 +41,19 @@ pub type Challenge = tokio::sync::oneshot::Sender<TwoFactorCallbackResponse>;
 const STORE: &str = "com.projectexia.connect.signing";
 fn keyring() -> Box<KeyringStorage> {
     Box::new(KeyringStorage::new(STORE.into()))
+}
+
+// Since Dec 22, 2026 Apple refuses about half of all newly made machine identities, and always
+// answers the same for one identity, before it looks at the password. Another one gets through.
+// Refused tries don't count toward locking the account.
+const MACHINE_REFUSED: [i64; 2] = [-29004, -22410];
+const MACHINES: u32 = 10;
+fn apple_code(e: &rootcause::Report) -> Option<i64> {
+    e.iter_reports()
+        .find_map(|r| match r.downcast_current_context::<SideloadError>()? {
+            SideloadError::AuthWithMessage(code, _) => Some(*code),
+            _ => None,
+        })
 }
 
 const SIGN_IN: &str = "com.projectexia.connect.account";
@@ -109,40 +123,53 @@ impl Account {
         secret: Zeroizing<String>,
         request: impl Fn(TwoFactorCallbackParams, Challenge) + Send + Sync,
     ) -> Result<Self> {
-        let provider = RemoteV3AnisetteProvider::default_provider()
-            .map_err(|_| anyhow::anyhow!("Signing service unavailable."))?
-            .set_storage(keyring());
         let canceled = Arc::new(AtomicBool::new(false));
-        let flag = canceled.clone();
-        let mut account = AppleAccount::builder(&email)
-            .anisette_provider(provider)
-            .err_429_retries(None)
-            .login(&secret, move |options: TwoFactorCallbackParams| {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                request(options, tx);
-                let flag = flag.clone();
-                async move {
-                    let reply = rx.await.unwrap_or(TwoFactorCallbackResponse::Abort);
-                    flag.store(
-                        matches!(reply, TwoFactorCallbackResponse::Abort),
-                        Ordering::Relaxed,
-                    );
-                    Ok(reply)
-                }
-            })
-            .await
-            .map_err(|_| {
-                if canceled.load(Ordering::Relaxed) {
-                    return anyhow::Error::new(Canceled);
-                }
-                anyhow::anyhow!(
-                    "Couldn’t sign in. Check your account, verification code and network."
-                )
-            })?;
+        let asked = AtomicBool::new(false);
+        let mut attempt = 1;
+        let mut account = loop {
+            let provider = RemoteV3AnisetteProvider::default_provider()
+                .map_err(|_| anyhow::anyhow!("Signing service unavailable."))?
+                .set_storage(keyring());
+            let flag = canceled.clone();
+            let refused = match AppleAccount::builder(&email)
+                .anisette_provider(provider)
+                .err_429_retries(None)
+                .login(&secret, |options: TwoFactorCallbackParams| {
+                    asked.store(true, Ordering::Relaxed);
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    request(options, tx);
+                    let flag = flag.clone();
+                    async move {
+                        let reply = rx.await.unwrap_or(TwoFactorCallbackResponse::Abort);
+                        flag.store(
+                            matches!(reply, TwoFactorCallbackResponse::Abort),
+                            Ordering::Relaxed,
+                        );
+                        Ok(reply)
+                    }
+                })
+                .await
+            {
+                Ok(account) => break account,
+                Err(e) => e,
+            };
+            if canceled.load(Ordering::Relaxed) {
+                return Err(Canceled.into());
+            }
+            let code = apple_code(&refused);
+            let again = !asked.load(Ordering::Relaxed)
+                && code.is_some_and(|c| MACHINE_REFUSED.contains(&c))
+                && attempt < MACHINES
+                && keyring().delete(ANISETTE_STATE_KEY).is_ok();
+            if !again {
+                return Err(crate::friendly::sign_in(code, &refused));
+            }
+            attempt += 1;
+        };
         drop(secret);
         let mut session = DeveloperSession::from_account(&mut account)
             .await
-            .map_err(|_| anyhow::anyhow!("Couldn’t open an Apple developer session."))?;
+            .map_err(|e| crate::friendly::sign_in(apple_code(&e), &e))?;
         let teams = session
             .list_teams()
             .await
