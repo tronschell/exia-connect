@@ -4,7 +4,7 @@ use crate::release::BASE;
 use anyhow::{Context, Result, ensure};
 use isideload::{
     SideloadError,
-    anisette::{AnisetteDataGenerator, AnisetteProvider, remote_v3::ANISETTE_STATE_KEY},
+    anisette::{AnisetteDataGenerator, AnisetteProvider},
     auth::{
         apple_account::{
             AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
@@ -44,7 +44,7 @@ pub struct Account {
     index: usize,
 }
 pub type Challenge = tokio::sync::oneshot::Sender<TwoFactorCallbackResponse>;
-const STORE: &str = "com.projectexia.connect.signing";
+pub const STORE: &str = "com.projectexia.connect.signing";
 fn keyring() -> Box<KeyringStorage> {
     Box::new(KeyringStorage::new(STORE.into()))
 }
@@ -167,7 +167,7 @@ impl Account {
         let mut attempt = 1;
         let mut account = loop {
             let provider = settings
-                .provider(server, keyring())
+                .provider(server)
                 .map_err(|_| anyhow::anyhow!("Signing service unavailable."))?;
             let flag = canceled.clone();
             let refused = match AppleAccount::builder(&email)
@@ -201,7 +201,7 @@ impl Account {
                     Some(c) => {
                         settings.refused.contains(&c)
                             && attempt < settings.tries
-                            && keyring().delete(ANISETTE_STATE_KEY).is_ok()
+                            && settings.forget(server)
                     }
                     None => {
                         let next = server + 1;
@@ -243,7 +243,7 @@ impl Account {
         let kept = Session::saved(email)?;
         let settings = Settings::load().await;
         let server = settings.server(0).await;
-        let provider = settings.provider(server, keyring()).ok()?;
+        let provider = settings.provider(server).ok()?;
         let info = provider.get_client_info().await.ok()?;
         let client = Arc::new(GrandSlam::new(info, false, None).await.ok()?);
         let identity = AnisetteDataGenerator::new(Arc::new(tokio::sync::RwLock::new(provider)));

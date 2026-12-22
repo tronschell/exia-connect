@@ -20,8 +20,8 @@ from websockets.sync.client import connect
 
 SERVERS = [
     "https://ani.iloader.app",
-    "https://exia-identity.fly.dev",
     "https://ani.sidestore.io",
+    "https://mac-ani.jkcoxson.com",
 ]
 MAC = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 AGENT = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
