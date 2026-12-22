@@ -7,6 +7,7 @@ mod friendly;
 mod install_lock;
 mod installer;
 mod notice;
+mod panel;
 mod release;
 mod service;
 mod setup;
@@ -22,7 +23,8 @@ mod update;
 use anyhow::Result;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, rgb, size,
+    App, AppContext, Bounds, QuitMode, WindowBackgroundAppearance, WindowBounds, WindowOptions, px,
+    rgb, size,
 };
 
 fn main() -> Result<()> {
@@ -53,9 +55,7 @@ fn main() -> Result<()> {
         } else {
             QuitMode::Explicit
         });
-    // A hidden Windows launch starts without the GPU. Opening the window attaches it.
-    #[cfg(windows)]
-    let application = if hidden {
+    let application = if (cfg!(windows) && hidden) || (cfg!(target_os = "macos") && !setup) {
         application.with_windowing(gpui_kit::WindowingRequest::Headless)
     } else {
         application
@@ -65,11 +65,18 @@ fn main() -> Result<()> {
     application.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        panel::fonts(cx);
         Theme::update(cx, |t| {
+            t.font_family = "Geist".into();
+            t.mono_font_family = "Geist Mono".into();
             t.font_size = px(15.);
             t.radius = px(12.);
-            t.colors.background = rgb(0x000000).into();
+            t.colors.background = panel::white(0.);
             t.colors.foreground = rgb(0xffffff).into();
+            t.colors.switch = panel::white(0.22);
+            t.colors.switch_thumb = rgb(0xffffff).into();
+            t.colors.muted_foreground = panel::white(0.6);
+            t.colors.caret = rgb(0xffffff).into();
             t.colors.border = rgb(0x2a2a2a).into();
             t.colors.ring = rgb(0x1fd1a5).into();
             t.colors.primary = rgb(0xffffff).into();
@@ -85,18 +92,18 @@ fn main() -> Result<()> {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(396.), px(316.)),
+                    size(px(panel::WIDTH), px(286.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(360.), px(316.))),
                 app_id: Some("com.projectexia.connect.setup".into()),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Install Exia Connect".into()),
-                    ..Default::default()
-                }),
+                titlebar: None,
+                window_background: WindowBackgroundAppearance::Transparent,
+                is_resizable: false,
                 ..Default::default()
             };
             match gpui_kit::open_window(options, cx, |window, cx| {
+                window.set_window_title("Install Exia Connect");
+                tray::glass(window, false);
                 cx.new(|cx| setup::Setup::new(window, cx, failed_update))
             }) {
                 Ok(_) => cx.activate(true),

@@ -2,7 +2,7 @@ use crate::{
     account::{self, Account, Challenge},
     device::{self, Device},
     installer,
-    notice::Notices,
+    notice::{self, Known, Notices},
     release::{self, Platform, Release, Transfer},
 };
 use anyhow::{Context, Result, ensure};
@@ -69,7 +69,7 @@ pub enum Action {
     DownloadMac(Release),
 }
 pub enum Event {
-    Devices(Vec<Row>, Option<String>),
+    Devices(Vec<Row>, Vec<Known>, bool, Option<String>),
     Releases(Config, bool),
     Signing(Vec<String>, usize, bool),
     Challenge(TwoFactorCallbackParams, Challenge),
@@ -147,6 +147,10 @@ fn save(bundle: &str, d: &Device, r: Option<&Receipt>) -> bool {
     } else {
         store.delete(&key).is_ok()
     }
+}
+static STOP_SIGN_IN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub fn stop_sign_in() {
+    STOP_SIGN_IN.notify_waiters();
 }
 struct Service {
     out: Sender<Event>,
@@ -387,7 +391,7 @@ impl Service {
         let mut rows = vec![];
         let mut due = vec![];
         let mut renewing = vec![];
-        let warning = match device::list().await {
+        let (untrusted, warning) = match device::list().await {
             Ok(found) => {
                 for d in found.devices {
                     let mut blocked = false;
@@ -438,7 +442,7 @@ impl Service {
                                         self.notices.record(&d, &r.version, r.expires);
                                     }
                                     if self.auto {
-                                        renewing.push(Notices::renewable_key(&d));
+                                        renewing.push(notice::key(&d));
                                     }
                                     let limit = if r.here { THREE_DAYS } else { TWO_DAYS };
                                     if background
@@ -466,11 +470,11 @@ impl Service {
                         blocked,
                     });
                 }
-                found.locked
+                (found.locked, None)
             }
-            Err(e) => Some(e.to_string()),
+            Err(e) => (false, Some(e.to_string())),
         };
-        self.send(Event::Devices(rows, warning));
+        self.send(Event::Devices(rows, self.notices.away(), untrusted, warning));
         self.notices
             .due(&renewing, self.auto && self.signer.is_some());
         for (d, r) in due {
@@ -496,14 +500,16 @@ impl Service {
     }
     async fn login(&self, email: String, password: Zeroizing<String>) -> Result<Account> {
         let tx = self.out.clone();
-        tokio::time::timeout(
+        let attempt = tokio::time::timeout(
             Duration::from_secs(240),
             Account::login(email, password, move |options, reply| {
                 let _ = tx.try_send(Event::Challenge(options, reply));
             }),
-        )
-        .await
-        .context("Sign-in timed out.")?
+        );
+        tokio::select! {
+            result = attempt => result.context("Sign-in timed out.")?,
+            _ = STOP_SIGN_IN.notified() => Err(account::Canceled.into()),
+        }
     }
     async fn sign_in(
         &mut self,
@@ -565,7 +571,7 @@ impl Service {
             return Ok(());
         };
         let team = current.team_id().to_owned();
-        self.send(Event::Progress(d.id.clone(), "Signing in…".into(), None));
+        self.send(Event::Progress(d.id.clone(), "Signing In".into(), None));
         match self.login(saved.email, saved.password).await {
             Ok(mut account) => {
                 if account.select_team(&team) {
@@ -774,7 +780,7 @@ impl Service {
                 let path = release::save_mac(&r, |n| {
                     self.send(Event::Progress(
                         "mac".into(),
-                        "Downloading Exia".into(),
+                        "Downloading".into(),
                         Some(n),
                     ))
                 })

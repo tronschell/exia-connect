@@ -75,9 +75,6 @@ fn version(value: &str) -> Result<[u32; 4]> {
 }
 
 impl Release {
-    pub fn label(&self) -> String {
-        format!("{} ({})", self.version, self.build)
-    }
     pub fn compare(&self, v: &str, b: &str) -> Result<Ordering> {
         Ok((version(&self.version)?, self.build.parse::<u64>()?)
             .cmp(&(version(v)?, b.parse::<u64>()?)))

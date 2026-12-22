@@ -6,16 +6,12 @@
 #include <signal.h>
 #include <unistd.h>
 
-// Rust opens the window on request. The status item lives without a window, so
-// Connect drops the window and its graphics memory while it waits in the menu bar.
 extern void connect_tray_request(int kind);
 
-// AppKit receives only display names and status text on the GPUI main thread.
-@interface ExiaStatus : NSObject <NSMenuDelegate>
+@interface ExiaStatus : NSObject
 @property(strong) NSStatusItem *item;
 @property BOOL busy;
 @property BOOL offerUpdate;
-@property(strong) NSMutableArray<NSMenuItem *> *devices;
 @end
 static ExiaStatus *status;
 @implementation ExiaStatus
@@ -26,43 +22,26 @@ static ExiaStatus *status;
 }
 - (NSMenu *)newMenu {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Exia Connect"];
-    menu.delegate = self;
-    [self menuNeedsUpdate:menu];
-    return menu;
-}
-- (void)menuNeedsUpdate:(NSMenu *)menu {
-    [menu removeAllItems];
     menu.autoenablesItems = NO;
-    for (NSMenuItem *device in [self.devices copy]) [menu addItem:device.copy];
-    if (self.devices.count == 0)
-        [menu addItemWithTitle:@"No connected devices" action:nil keyEquivalent:@""].enabled = NO;
-    [menu addItem:NSMenuItem.separatorItem];
     if (self.offerUpdate && !self.busy)
         [menu addItemWithTitle:@"Update All" action:@selector(updateEvery:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Open Exia Connect" action:@selector(open:) keyEquivalent:@""].target = self;
     NSMenuItem *quit = [menu addItemWithTitle:@"Quit Exia Connect" action:@selector(quit:) keyEquivalent:@"q"];
     quit.target = self;
     quit.enabled = !self.busy;
+    return menu;
+}
+- (void)press:(NSStatusBarButton *)button {
+    NSEvent *event = NSApp.currentEvent;
+    if (event.type == NSEventTypeRightMouseDown || (event.modifierFlags & NSEventModifierFlagControl)) {
+        self.item.menu = [self newMenu];
+        [button performClick:nil];
+        self.item.menu = nil;
+    } else {
+        connect_tray_request(4);
+    }
 }
 @end
-
-void connect_tray_clear(void) {status.devices=[NSMutableArray array];}
-void connect_tray_row(int kind,const char *label,const char *state,int yellow) {
-    if (!status) return;
-    NSString *name=[NSString stringWithUTF8String:label];
-    NSString *value=[NSString stringWithUTF8String:state];
-    NSString *title=[NSString stringWithFormat:@"%@    %@",name,value];
-    NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
-    NSString *symbol=kind==2 ? @"tv" : (kind==1 ? @"ipad" : @"iphone");
-    if (@available(macOS 11,*)) item.image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:symbol];
-    NSMutableAttributedString *text=[[NSMutableAttributedString alloc] initWithString:title
-        attributes:@{NSForegroundColorAttributeName:NSColor.labelColor,NSFontAttributeName:[NSFont menuFontOfSize:13]}];
-    NSColor *color=yellow ? [NSColor colorWithSRGBRed:244/255.0 green:196/255.0 blue:48/255.0 alpha:1] : NSColor.secondaryLabelColor;
-    [text addAttribute:NSForegroundColorAttributeName value:color range:NSMakeRange(title.length-value.length,value.length)];
-    item.attributedTitle=text;
-    item.enabled=NO;
-    [status.devices addObject:item];
-}
 
 int connect_tray_start(void) {
     status = [ExiaStatus new];
@@ -74,43 +53,92 @@ int connect_tray_start(void) {
     button.image = icon;
     button.toolTip = @"Exia Connect";
     [button setAccessibilityLabel:@"Exia Connect"];
-    status.item.menu = [status newMenu];
-
-    // Provide the same commands from the application menu, including Command-Q.
-    // It stays accessible when a crowded menu bar has hidden our status icon.
-    NSMenu *main = NSApp.mainMenu ?: [[NSMenu alloc] initWithTitle:@""];
-    NSMenuItem *app = main.itemArray.firstObject;
-    if (!app) app = [main addItemWithTitle:@"Exia Connect" action:nil keyEquivalent:@""];
-    if (!app.submenu.numberOfItems) app.submenu = [status newMenu];
-    if (!NSApp.mainMenu) NSApp.mainMenu = main;
+    button.target = status;
+    button.action = @selector(press:);
+    [button sendActionOn:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown];
     return 1;
 }
 void connect_tray_stop(void) {}
-void connect_tray_reveal(void) {
-    // Defer the AppKit menu tracking loop until GPUI finishes its click handler.
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSStatusBarButton *button = status.item.button;
-        if (button.window.visible) {
-            [button performClick:nil];
-        } else {
-            [status.item.menu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
-        }
-    });
-}
+static NSWindow *panel;
+void connect_tray_closed(void) { panel = nil; }
 void connect_tray_busy(int busy) { status.busy = busy != 0; }
 void connect_tray_update_all(int offer) { status.offerUpdate = offer != 0; }
+
+static const CGFloat panel_radius = 30, panel_gap = 8;
 void connect_window_front(void *view) {
     NSWindow *window = [(__bridge NSView *)view window];
     if (!window) return;
-    [NSApp unhide:nil];
-    [NSApp activateIgnoringOtherApps:YES];
-    [window deminiaturize:nil];
     [window makeKeyAndOrderFront:nil];
 }
-// Connect draws a still list, so two drawables keep up and save a full-size buffer.
-void connect_window_lean(void *view) {
-    CALayer *layer = [(__bridge NSView *)view layer];
+void connect_panel_glass(void *handle, int hangs) {
+    NSView *view = (__bridge NSView *)handle;
+    NSWindow *window = view.window;
+    NSView *content = window.contentView;
+    if (hangs) panel = window;
+    window.styleMask = NSWindowStyleMaskBorderless | (hangs ? NSWindowStyleMaskNonactivatingPanel : 0);
+    window.movableByWindowBackground = !hangs;
+    window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    window.backgroundColor = NSColor.clearColor;
+    window.opaque = NO;
+    window.hasShadow = YES;
+    CALayer *layer = view.layer;
     if ([layer isKindOfClass:CAMetalLayer.class]) ((CAMetalLayer *)layer).maximumDrawableCount = 2;
+    Class liquid = NSClassFromString(@"NSGlassEffectView");
+    NSView *glass = nil;
+    if (liquid) {
+        glass = [[liquid alloc] initWithFrame:content.bounds];
+        [glass setValue:@(panel_radius) forKey:@"cornerRadius"];
+    } else {
+        NSVisualEffectView *pane = [[NSVisualEffectView alloc] initWithFrame:content.bounds];
+        pane.material = NSVisualEffectMaterialHUDWindow;
+        pane.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        pane.state = NSVisualEffectStateActive;
+        CGFloat side = 2 * panel_radius + 1;
+        NSImage *mask = [NSImage imageWithSize:NSMakeSize(side, side) flipped:NO drawingHandler:^BOOL(NSRect r) {
+            [NSColor.blackColor set];
+            [[NSBezierPath bezierPathWithRoundedRect:r xRadius:panel_radius yRadius:panel_radius] fill];
+            return YES;
+        }];
+        mask.capInsets = NSEdgeInsetsMake(panel_radius, panel_radius, panel_radius, panel_radius);
+        mask.resizingMode = NSImageResizingModeStretch;
+        pane.maskImage = mask;
+        glass = pane;
+    }
+    NSView *shape = [[NSView alloc] initWithFrame:content.bounds];
+    shape.wantsLayer = YES;
+    shape.layer.cornerRadius = panel_radius;
+    shape.layer.masksToBounds = YES;
+    glass.autoresizingMask = shape.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [shape addSubview:glass];
+    [content addSubview:shape positioned:NSWindowBelow relativeTo:view];
+    [window makeFirstResponder:view];
+}
+void connect_panel_place(void *handle, double width, double full, int first) {
+    NSView *view = (__bridge NSView *)handle;
+    NSWindow *window = view.window;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!window) return;
+        if (window != panel) {
+            NSRect old = window.frame;
+            [window setFrame:NSMakeRect(NSMinX(old), NSMaxY(old) - full, width, full) display:YES];
+            if (first) [window center];
+            return;
+        }
+        NSStatusBarButton *button = status.item.button;
+        NSWindow *bar = button.window;
+        BOOL shown = bar && (bar.occlusionState & NSWindowOcclusionStateVisible) && bar.screen;
+        NSScreen *screen = shown ? bar.screen : (NSScreen.mainScreen ?: NSScreen.screens.firstObject);
+        NSRect room = NSInsetRect(screen.visibleFrame, panel_gap, panel_gap);
+        CGFloat x = NSMaxX(room) - width;
+        if (shown) {
+            NSRect icon = [bar convertRectToScreen:[button convertRect:button.bounds toView:nil]];
+            x = MIN(x, MAX(NSMinX(room), round(NSMidX(icon) - width / 2)));
+        }
+        CGFloat height = MIN(full, NSHeight(room));
+        [window setFrame:NSMakeRect(x, NSMaxY(room) - height, width, height) display:YES];
+        [window invalidateShadow];
+        if (first) connect_window_front((__bridge void *)view);
+    });
 }
 int connect_window_visible(void *view) {
     NSWindow *window = [(__bridge NSView *)view window];

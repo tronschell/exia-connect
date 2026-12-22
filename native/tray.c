@@ -4,6 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -11,59 +12,19 @@
 #define EXIA_TRAY_MSG (WM_APP + 0x375)
 #define EXIA_NOTIFY_MSG (WM_APP + 0x376)
 #define EXIA_SHOW_MSG (WM_APP + 0x377)
+#define EXIA_PLACE_MSG (WM_APP + 0x378)
+#define EXIA_PANEL_GAP 12
+#define EXIA_DARK_MODE 20
+#define EXIA_CORNER 33
+#define EXIA_CORNER_ROUND 2
+#define EXIA_BACKDROP 38
+#define EXIA_BACKDROP_ACRYLIC 3
+#define EXIA_ACCENT_ACRYLIC 4
 #define EXIA_TRAY_CLASS L"ExiaConnectTray"
 static UINT taskbar_created;
 static NOTIFYICONDATAW icon;
 static BOOL busy, added, offer_update;
 
-typedef struct {
-    WCHAR text[256];
-    int kind;
-    BOOL update;
-} DeviceRow;
-static DeviceRow devices[64];
-static int device_count;
-void connect_tray_clear(void) {device_count=0;}
-void connect_tray_row(int kind,const char *label,const char *state,int yellow) {
-    if (device_count >= (int)ARRAYSIZE(devices)) return;
-    DeviceRow *row=&devices[device_count];
-    row->kind=kind;
-    row->update=yellow;
-    WCHAR *line=row->text;
-    int used=MultiByteToWideChar(CP_UTF8,0,label,-1,line,140);
-    if(!used)return;
-    line[used-1]=L'\t';
-    if(MultiByteToWideChar(CP_UTF8,0,state,-1,line+used,116))device_count++;
-}
-// Keep native menu text, keyboard navigation and screen reader labels. A small
-// glyph identifies the device and marks available updates in Exia yellow.
-static HBITMAP device_symbol(const DeviceRow *row) {
-    BITMAPINFO info = {0};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = 16;
-    info.bmiHeader.biHeight = -16;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    DWORD *pixels = NULL;
-    HBITMAP image = CreateDIBSection(NULL,&info,DIB_RGB_COLORS,(void**)&pixels,NULL,0);
-    if (!image) return NULL;
-    COLORREF color = row->update ? RGB(244,196,48) : GetSysColor(COLOR_MENUTEXT);
-    DWORD ink = 0xff000000u | ((DWORD)GetRValue(color)<<16) |
-                ((DWORD)GetGValue(color)<<8) | GetBValue(color);
-    int left = row->kind==2 ? 0 : (row->kind==1 ? 2 : 4);
-    int top = row->kind==2 ? 3 : 1;
-    int right = 15-left, bottom = row->kind==2 ? 12 : 14;
-    for(int y=0;y<16;y++) for(int x=0;x<16;x++) {
-        BOOL outline = ((x==left || x==right) && y>top && y<bottom) ||
-                       ((y==top || y==bottom) && x>left && x<right);
-        BOOL mark = row->kind==2 ? (y==14 && x>=5 && x<=10) :
-                                   (y==12 && (x==7 || x==8));
-        pixels[16*y+x] = (outline || mark) ? ink : 0;
-    }
-    return image;
-}
-// Rust opens the window on request. The icon has its own hidden window, so
-// Connect drops the app window and its graphics memory while it sits in the tray.
 extern void connect_tray_request(int kind);
 static HWND tray_window;
 static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
@@ -97,43 +58,19 @@ static LRESULT CALLBACK tray_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
             connect_tray_request(1);
             return 0;
         }
-        if (lp == WM_LBUTTONUP || lp == NIN_SELECT || lp == NIN_KEYSELECT || lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+        if (lp == WM_LBUTTONUP || lp == NIN_SELECT || lp == NIN_KEYSELECT) {
+            connect_tray_request(4);
+        } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
             POINT p;
-            NOTIFYICONIDENTIFIER item = {0};
-            item.cbSize = sizeof(item);
-            item.hWnd = w;
-            item.uID = icon.uID;
-            RECT bounds;
-            if (lp == NIN_KEYSELECT && SUCCEEDED(Shell_NotifyIconGetRect(&item, &bounds))) {
-                p.x = (bounds.left + bounds.right) / 2;
-                p.y = bounds.top;
-            } else {
-                GetCursorPos(&p);
-            }
+            GetCursorPos(&p);
             HMENU menu=CreatePopupMenu();
             if (!menu) return 0;
-            if (!device_count) AppendMenuW(menu,MF_STRING|MF_GRAYED,0,L"No connected devices");
-            HBITMAP symbols[ARRAYSIZE(devices)] = {0};
-            int count = device_count;
-            for (int i=0;i<count;i++) {
-                AppendMenuW(menu,MF_STRING|MF_GRAYED,10+i,devices[i].text);
-                symbols[i]=device_symbol(&devices[i]);
-                if (symbols[i]) {
-                    MENUITEMINFOW info = {0};
-                    info.cbSize=sizeof(info);
-                    info.fMask=MIIM_BITMAP;
-                    info.hbmpItem=symbols[i];
-                    SetMenuItemInfoW(menu,10+i,FALSE,&info);
-                }
-            }
-            AppendMenuW(menu,MF_SEPARATOR,0,NULL);
             if (offer_update && !busy) AppendMenuW(menu,MF_STRING,3,L"Update All");
             AppendMenuW(menu,MF_STRING,1,L"Open Exia Connect");
             AppendMenuW(menu,MF_STRING | (busy ? MF_GRAYED : 0),2,L"Quit Exia Connect");
             SetForegroundWindow(w);
             int cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,w,NULL);
             DestroyMenu(menu);
-            for (int i=0;i<count;i++) if (symbols[i]) DeleteObject(symbols[i]);
             PostMessageW(w,WM_NULL,0,0);
             if (cmd==1) connect_tray_request(1);
             if (cmd==2 && !busy) connect_tray_request(2);
@@ -175,9 +112,7 @@ void connect_tray_stop(void) {
     if (tray_window) DestroyWindow(tray_window);
     tray_window=NULL;
 }
-void connect_tray_reveal(void) {
-    if(added) PostMessageW(tray_window, EXIA_TRAY_MSG, icon.uID, NIN_KEYSELECT);
-}
+void connect_tray_closed(void) {}
 void connect_tray_busy(int value) {busy=value!=0;}
 void connect_tray_update_all(int value) {offer_update=value!=0;}
 void connect_window_front(void *handle) {
@@ -185,7 +120,104 @@ void connect_window_front(void *handle) {
     ShowWindow(w, IsIconic(w) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(w);
 }
-void connect_window_lean(void *handle) {(void)handle;}
+
+static RECT panel_room(BOOL *left, BOOL *top) {
+    POINT origin = {0, 0};
+    MONITORINFO screen = {0};
+    screen.cbSize = sizeof(screen);
+    GetMonitorInfoW(MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY), &screen);
+    RECT room = screen.rcWork;
+    APPBARDATA bar = {0};
+    bar.cbSize = sizeof(bar);
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &bar)) {
+        int wide = bar.rc.right - bar.rc.left, tall = bar.rc.bottom - bar.rc.top;
+        *left = bar.uEdge == ABE_LEFT;
+        *top = bar.uEdge == ABE_TOP;
+        if (*left) room.left = max(room.left, screen.rcMonitor.left + wide);
+        else if (*top) room.top = max(room.top, screen.rcMonitor.top + tall);
+        else if (bar.uEdge == ABE_RIGHT) room.right = min(room.right, screen.rcMonitor.right - wide);
+        else room.bottom = min(room.bottom, screen.rcMonitor.bottom - tall);
+    }
+    return room;
+}
+static HWND panel;
+static double panel_width, panel_height;
+static void panel_place(HWND w, BOOL first) {
+    BOOL left = FALSE, top = FALSE;
+    RECT room = panel_room(&left, &top);
+    if (first) SetWindowPos(w, NULL, room.left, room.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    double scale = GetDpiForWindow(w) / 96.0;
+    int gap = (int)(EXIA_PANEL_GAP * scale + 0.5);
+    int width = (int)(panel_width * scale + 0.5), height = (int)(panel_height * scale + 0.5);
+    if (w != panel) {
+        int x = (room.left + room.right - width) / 2, y = (room.top + room.bottom - height) / 2;
+        SetWindowPos(w, NULL, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | (first ? 0 : SWP_NOMOVE));
+        return;
+    }
+    height = min(height, room.bottom - room.top - 2 * gap);
+    int x = left ? room.left + gap : room.right - gap - width;
+    int y = top ? room.top + gap : room.bottom - gap - height;
+    SetWindowPos(w, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE);
+    if (first) connect_window_front(w);
+}
+static LRESULT CALLBACK panel_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    (void)data;
+    if (msg == EXIA_PLACE_MSG) {
+        panel_place(w, wp != 0);
+        return 0;
+    }
+    if (msg == WM_NCACTIVATE) return DefWindowProcW(w, msg, TRUE, -1);
+    if (msg == WM_NCDESTROY) {
+        if (panel == w) panel = NULL;
+        RemoveWindowSubclass(w, panel_proc, id);
+    }
+    return DefSubclassProc(w, msg, wp, lp);
+}
+typedef struct {
+    int state, flags;
+    DWORD color;
+    int animation;
+} AccentPolicy;
+typedef struct {
+    int attribute;
+    void *data;
+    SIZE_T size;
+} CompositionData;
+static void panel_accent(HWND w, int state, DWORD color) {
+    BOOL (WINAPI *set)(HWND, CompositionData *) =
+        (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
+    AccentPolicy policy = {state, 0, color, 0};
+    CompositionData data = {19, &policy, sizeof(policy)};
+    if (set) set(w, &data);
+}
+void connect_panel_glass(void *handle, int hangs) {
+    HWND w = (HWND)handle;
+    if (hangs) panel = w;
+    SetWindowSubclass(w, panel_proc, 1, 0);
+    SetWindowLongPtrW(w, GWL_STYLE, (GetWindowLongPtrW(w, GWL_STYLE) & WS_VISIBLE) | WS_POPUP | WS_CLIPCHILDREN |
+                                    (hangs ? 0 : WS_SYSMENU | WS_MINIMIZEBOX));
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(w, EXIA_DARK_MODE, &dark, sizeof(dark));
+    int corner = EXIA_CORNER_ROUND;
+    DwmSetWindowAttribute(w, EXIA_CORNER, &corner, sizeof(corner));
+    int material = EXIA_BACKDROP_ACRYLIC;
+    if (SUCCEEDED(DwmSetWindowAttribute(w, EXIA_BACKDROP, &material, sizeof(material)))) {
+        MARGINS all = {-1, -1, -1, -1};
+        panel_accent(w, 0, 0);
+        DwmExtendFrameIntoClientArea(w, &all);
+    } else {
+        panel_accent(w, EXIA_ACCENT_ACRYLIC, 0x99202020);
+    }
+    SetWindowPos(w, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+void connect_panel_place(void *handle, double width, double height, int first) {
+    panel_width = width;
+    panel_height = height;
+    PostMessageW((HWND)handle, EXIA_PLACE_MSG, first, 0);
+}
+void connect_hand_front(unsigned int pid) {
+    AllowSetForegroundWindow(pid);
+}
 int connect_window_visible(void *handle) {
     HWND w=(HWND)handle;
     return IsWindowVisible(w) && !IsIconic(w);
@@ -222,7 +254,6 @@ int connect_start_link(const wchar_t* exe) {
     if(SUCCEEDED(init))CoUninitialize();
     return SUCCEEDED(hr);
 }
-// One Connect per person. Opening it again shows the window of the one in the tray.
 int connect_only(int show) {
     for (int tries = 0; tries < 50; tries++) {
         // Held until this process ends, so the next launch finds it.
