@@ -27,6 +27,9 @@ pub fn fonts(cx: &App) {
 pub fn white(alpha: f32) -> Hsla {
     hsla(0., 0., 1., alpha)
 }
+pub fn shade() -> Hsla {
+    hsla(0., 0., 0., if cfg!(windows) { 0.45 } else { 0. })
+}
 pub fn column() -> Div {
     div().flex().flex_col()
 }

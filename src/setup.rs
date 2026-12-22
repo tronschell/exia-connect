@@ -413,6 +413,7 @@ impl Render for Setup {
             .id("install")
             .window_control_area(WindowControlArea::Drag)
             .size_full()
+            .bg(panel::shade())
             .font_family("Geist")
             .font_weight(FontWeight::MEDIUM)
             .text_color(panel::white(1.))

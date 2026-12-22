@@ -1521,6 +1521,7 @@ impl Render for View {
             .track_focus(&self.panel)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| v.key(e, w, cx)))
             .size_full()
+            .bg(panel::shade())
             .overflow_y_scroll()
             .font_family("Geist")
             .font_weight(FontWeight::MEDIUM)
