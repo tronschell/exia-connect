@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <ServiceManagement/ServiceManagement.h>
 #import <UserNotifications/UserNotifications.h>
 #include <errno.h>
 #include <malloc/malloc.h>
@@ -221,4 +222,32 @@ void connect_notify(const char *title, const char *body) {
             if (granted) [center addNotificationRequest:request withCompletionHandler:nil];
         }];
     });
+}
+
+int connect_login_state(void) {
+    if (!notify_ready()) return 0;
+    switch (SMAppService.mainAppService.status) {
+        case SMAppServiceStatusEnabled: return 1;
+        case SMAppServiceStatusRequiresApproval: return 2;
+        default: return 0;
+    }
+}
+int connect_login_set(int on) {
+    if (!notify_ready()) return 0;
+    SMAppService *service = SMAppService.mainAppService;
+    NSError *error = nil;
+    if (on) {
+        [service registerAndReturnError:&error];
+        return connect_login_state() != 0;
+    }
+    if (connect_login_state() == 0) return 1;
+    return [service unregisterAndReturnError:&error];
+}
+void connect_login_settings(void) {
+    if (connect_login_state() == 2) [SMAppService openSystemSettingsLoginItems];
+}
+int connect_login_launch(void) {
+    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    return event.eventID == kAEOpenApplication
+        && [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
 }

@@ -12,6 +12,7 @@ mod panel;
 mod release;
 mod service;
 mod setup;
+mod startup;
 mod tray;
 #[cfg(not(target_os = "macos"))]
 mod tv;
@@ -20,6 +21,7 @@ mod tv;
 mod tv;
 mod ui;
 mod update;
+mod wireless;
 
 use anyhow::Result;
 use gpui_kit::component::{Theme, ThemeMode};
@@ -115,7 +117,8 @@ fn main() -> Result<()> {
             }
             return;
         }
-        ui::launch(hidden, cx);
+        startup::first();
+        ui::launch(hidden || startup::launched_at_login(), cx);
     });
     Ok(())
 }

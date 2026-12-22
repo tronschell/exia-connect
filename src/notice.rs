@@ -101,7 +101,7 @@ pub fn key(d: &Device) -> String {
 fn computer() -> &'static str {
     if cfg!(windows) { "PC" } else { "Mac" }
 }
-fn write(name: &str, data: &[u8]) -> bool {
+pub fn write(name: &str, data: &[u8]) -> bool {
     use std::io::Write;
     let Some(path) = home(name) else { return false };
     let Some(folder) = path.parent() else { return false };
@@ -228,7 +228,7 @@ impl Notices {
             .collect()
     }
     // Days-left reminders only for devices Connect can't renew by itself right now.
-    pub fn due(&mut self, renewing: &[String], automatic: bool) {
+    pub fn due(&mut self, renewing: &[String], automatic: bool, wifi: bool) {
         let now = now();
         for k in &mut self.store.devices {
             let left = k.expires.saturating_sub(now);
@@ -269,7 +269,11 @@ impl Notices {
                     computer()
                 )
             } else {
-                format!("Connect it to this {} so Exia renews.", computer())
+                format!(
+                    "Plug it into this {}{} so Exia renews.",
+                    computer(),
+                    if wifi { ", or unlock it on the same Wi-Fi," } else { "" }
+                )
             };
             post(&title, &body);
         }

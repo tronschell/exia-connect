@@ -125,6 +125,23 @@ impl Device {
         .await
         .context("Unlock your device and reconnect it to check Exia.")?
     }
+    pub async fn set_wireless(&self, on: bool) -> Result<bool> {
+        const KEY: &str = "EnableWifiConnections";
+        const DOMAIN: Option<&str> = Some("com.apple.mobile.wireless_lockdown");
+        timeout(Duration::from_secs(8), async {
+            let provider = self.provider()?;
+            let mut lock = LockdownClient::connect(&provider).await?;
+            lock.start_session(&provider.get_pairing_file().await?)
+                .await?;
+            let now = lock.get_value(Some(KEY), DOMAIN).await.ok();
+            if now.and_then(|v| v.as_boolean()).unwrap_or(false) == on {
+                return Ok(false);
+            }
+            lock.set_value(KEY, Value::Boolean(on), DOMAIN).await?;
+            Ok(true)
+        })
+        .await?
+    }
     pub async fn expires(&self, bundle: &str) -> Result<Option<SystemTime>> {
         if self.link.is_some() {
             return crate::tv::expires(self, bundle).await;

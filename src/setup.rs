@@ -133,6 +133,10 @@ fn stage(folder: &Path) -> Result<()> {
             .success(),
         "The app did not pass macOS verification. Download a fresh copy."
     );
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(folder)
+        .output();
     let info = plist::Value::from_file(folder.join("Contents/Info.plist"))?;
     ensure!(
         info.as_dictionary()

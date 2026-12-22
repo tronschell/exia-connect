@@ -298,3 +298,29 @@ void connect_notify(const char *title, const char *body) {
         note->szInfo[ARRAYSIZE(note->szInfo) - 1] = 0;
     if (!PostMessageW(tray_window, EXIA_NOTIFY_MSG, 0, (LPARAM)note)) HeapFree(GetProcessHeap(), 0, note);
 }
+
+static const wchar_t *LOGIN_NAME = L"Exia Connect";
+static const wchar_t *LOGIN_RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t *LOGIN_APPROVED = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+int connect_login_state(void) {
+    if (RegGetValueW(HKEY_CURRENT_USER, LOGIN_RUN, LOGIN_NAME, RRF_RT_REG_SZ, NULL, NULL, NULL) != ERROR_SUCCESS) return 0;
+    BYTE value[16] = {0};
+    DWORD size = sizeof(value);
+    LSTATUS read = RegGetValueW(HKEY_CURRENT_USER, LOGIN_APPROVED, LOGIN_NAME, RRF_RT_REG_BINARY, NULL, value, &size);
+    return read == ERROR_SUCCESS && (value[0] & 1) ? 2 : 1;
+}
+int connect_login_set(int on) {
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, LOGIN_APPROVED, LOGIN_NAME);
+    if (!on) {
+        LSTATUS gone = RegDeleteKeyValueW(HKEY_CURRENT_USER, LOGIN_RUN, LOGIN_NAME);
+        return gone == ERROR_SUCCESS || gone == ERROR_FILE_NOT_FOUND;
+    }
+    wchar_t command[1024];
+    command[0] = L'"';
+    DWORD length = GetModuleFileNameW(NULL, command + 1, 1000);
+    if (!length || length >= 1000) return 0;
+    lstrcpyW(command + 1 + length, L"\" --hidden");
+    return RegSetKeyValueW(HKEY_CURRENT_USER, LOGIN_RUN, LOGIN_NAME, REG_SZ, command,
+                           (DWORD)((lstrlenW(command) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+void connect_login_settings(void) {}
