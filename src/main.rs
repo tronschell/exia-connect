@@ -4,6 +4,7 @@ mod account;
 mod assets;
 mod device;
 mod friendly;
+mod identity;
 mod install_lock;
 mod installer;
 mod notice;
