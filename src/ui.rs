@@ -2,7 +2,7 @@ use crate::{
     account::Challenge,
     device::Device,
     release::{Release, Transfer},
-    service::{self, Action, Config, Event, PairReply, Row},
+    service::{self, Action, Config, Event, PairReply, Pending, Row},
 };
 use gpui_kit::{
     assets::IconName,
@@ -40,7 +40,7 @@ pub struct View {
     // Only keep disconnected devices in memory for the current session.
     disconnected: Vec<Row>,
     needs_attention: HashSet<String>,
-    pending: Option<(Device, Release)>,
+    pending: Option<Pending>,
     options: bool,
     details: bool,
     releases: Config,
@@ -461,7 +461,18 @@ impl View {
         self.error = None;
         self.message = None;
         if self.teams.is_empty() {
-            self.pending = Some((d, r));
+            let entry = self.rows.iter().find(|e| e.device.id() == d.id());
+            let verb = match entry.map(|e| self.row_status(e).0) {
+                Some("Update") => "update",
+                Some("Renew") => "renew",
+                _ => "install",
+            };
+            self.pending = Some(Pending {
+                bundle: entry.and_then(|e| e.bundle.clone()),
+                device: d,
+                release: r,
+                verb,
+            });
             self.options = false;
             self.account = true;
             self.details = false;
@@ -474,6 +485,9 @@ impl View {
     }
     // Connected devices that already run Exia and need an Update or a Renew.
     fn batch(&self) -> Vec<(Device, Release)> {
+        if self.teams.is_empty() {
+            return vec![];
+        }
         self.rows
             .iter()
             .filter(|e| e.installed.is_some() && !e.device.pairing())
@@ -719,8 +733,12 @@ impl View {
                     "Verify"
                 } else if self.working {
                     "Signing in…"
-                } else if self.pending.is_some() {
-                    "Sign in and install"
+                } else if let Some(verb) = self.pending.as_ref().map(|p| p.verb) {
+                    match verb {
+                        "update" => "Sign in and update",
+                        "renew" => "Sign in and renew",
+                        _ => "Sign in and install",
+                    }
                 } else {
                     "Sign in"
                 },
@@ -809,12 +827,13 @@ impl View {
         for entry in &self.rows {
             let d = &entry.device;
             let (label, _, upgrade, latest, days) = self.row_status(entry);
-            let pending = self.pending.as_ref().is_some_and(|(p, _)| p.id() == d.id());
-            let mut state = if pending {
-                if self.challenge.is_some() {
-                    "Verify account"
-                } else {
-                    "Sign in to install"
+            let pending = self.pending.as_ref().filter(|p| p.device.id() == d.id());
+            let mut state = if let Some(p) = pending {
+                match p.verb {
+                    _ if self.challenge.is_some() => "Verify account",
+                    "update" => "Sign in to update",
+                    "renew" => "Sign in to renew",
+                    _ => "Sign in to install",
                 }
             } else if self.needs_attention.contains(d.id()) {
                 "Needs attention"

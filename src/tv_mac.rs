@@ -3,7 +3,7 @@
 
 use crate::device::Device;
 use anyhow::{Result, bail};
-use std::{future::Future, path::Path};
+use std::{future::Future, path::Path, time::SystemTime};
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +23,14 @@ pub fn log(step: &str) {
 }
 
 pub async fn installed(_: &Device, _: &str) -> Result<Option<(String, String)>> {
+    bail!("Pair your Apple TV in Xcode.")
+}
+
+pub async fn found(_: &Device) -> Result<Option<(String, (String, String))>> {
+    bail!("Pair your Apple TV in Xcode.")
+}
+
+pub async fn expires(_: &Device, _: &str) -> Result<Option<SystemTime>> {
     bail!("Pair your Apple TV in Xcode.")
 }
 

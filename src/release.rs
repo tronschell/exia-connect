@@ -58,6 +58,10 @@ pub struct Release {
     pub url: String,
 }
 
+pub fn order(a: &(String, String), b: &(String, String)) -> Result<Ordering> {
+    Ok((version(&a.0)?, a.1.parse::<u64>()?).cmp(&(version(&b.0)?, b.1.parse::<u64>()?)))
+}
+
 fn version(value: &str) -> Result<[u32; 4]> {
     let mut parts = [0; 4];
     for (i, component) in value.split('.').enumerate() {
