@@ -44,7 +44,7 @@ fn main() {
         "windows" => {
             println!("cargo:rerun-if-changed=native/tray.c");
             cc.file("native/tray.c").compile("connect_tray");
-            for lib in ["shell32", "user32", "gdi32", "comctl32", "ole32", "uuid", "advapi32"] {
+            for lib in ["shell32", "user32", "gdi32", "comctl32", "ole32", "uuid", "advapi32", "dwmapi"] {
                 println!("cargo:rustc-link-lib={lib}");
             }
             #[cfg(windows)]

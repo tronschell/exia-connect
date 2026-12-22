@@ -57,17 +57,25 @@ struct Store {
     connect: Option<String>,
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
-struct Known {
-    key: String,
-    name: String,
-    tv: bool,
-    version: String,
+pub struct Known {
+    pub key: String,
+    pub name: String,
+    pub tv: bool,
+    #[serde(default)]
+    pub ipad: bool,
+    pub version: String,
     build: String,
     expires: u64,
     #[serde(default)]
     sent: u8,
     #[serde(default)]
     failed: u64,
+}
+
+impl Known {
+    pub fn days(&self) -> u64 {
+        self.expires.saturating_sub(now()).div_ceil(DAY)
+    }
 }
 
 pub struct Notices {
@@ -84,7 +92,7 @@ fn now() -> u64 {
 fn secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
-fn key(d: &Device) -> String {
+pub fn key(d: &Device) -> String {
     Sha256::digest(format!("notice/{}", d.id()))
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -170,6 +178,7 @@ impl Notices {
             key: key.clone(),
             name: d.name.clone(),
             tv: d.tv,
+            ipad: d.ipad,
             version: r.version.clone(),
             build: r.build.clone(),
             expires,
@@ -179,7 +188,7 @@ impl Notices {
         match self.store.devices.iter_mut().find(|k| k.key == key) {
             Some(k) => {
                 let renewed = k.expires != expires;
-                if renewed || k.name != d.name || k.version != r.version || k.build != r.build {
+                if renewed || k.name != d.name || k.ipad != d.ipad || k.version != r.version || k.build != r.build {
                     let (sent, failed) = (k.sent, k.failed);
                     *k = entry;
                     if !renewed {
@@ -209,8 +218,14 @@ impl Notices {
             self.save();
         }
     }
-    pub fn renewable_key(d: &Device) -> String {
-        key(d)
+    pub fn away(&self) -> Vec<Known> {
+        let limit = now().saturating_sub(14 * DAY);
+        self.store
+            .devices
+            .iter()
+            .filter(|k| k.expires > limit)
+            .cloned()
+            .collect()
     }
     // Days-left reminders only for devices Connect can't renew by itself right now.
     pub fn due(&mut self, renewing: &[String], automatic: bool) {

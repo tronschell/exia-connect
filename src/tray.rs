@@ -3,25 +3,21 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{ffi::c_void, sync::OnceLock};
 
 unsafe extern "C" {
-    fn connect_tray_clear();
-    fn connect_tray_row(
-        kind: i32,
-        name: *const std::ffi::c_char,
-        state: *const std::ffi::c_char,
-        update: i32,
-    );
     fn connect_tray_start() -> i32;
     fn connect_tray_stop();
-    fn connect_tray_reveal();
+    fn connect_tray_closed();
     fn connect_tray_busy(busy: i32);
     fn connect_tray_update_all(offer: i32);
     fn connect_window_front(handle: *mut c_void);
     fn connect_window_visible(handle: *mut c_void) -> i32;
-    fn connect_window_lean(handle: *mut c_void);
+    fn connect_panel_glass(handle: *mut c_void, hangs: i32);
+    fn connect_panel_place(handle: *mut c_void, width: f64, height: f64, first: i32);
     fn connect_release_memory();
     fn connect_wait_exit(pid: u32, ms: u32) -> i32;
     #[cfg(windows)]
     fn connect_only(show: i32) -> i32;
+    #[cfg(windows)]
+    fn connect_hand_front(pid: u32);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,17 +25,18 @@ pub enum Request {
     Open,
     Quit,
     UpdateAll,
+    Toggle,
 }
 
 static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
 
-// The menu bar or tray menu asks for the window or to quit. GPUI handles it on its main thread.
 #[unsafe(no_mangle)]
 extern "C" fn connect_tray_request(kind: i32) {
     if let Some(send) = REQUESTS.get() {
         let _ = send.try_send(match kind {
             2 => Request::Quit,
             3 => Request::UpdateAll,
+            4 => Request::Toggle,
             _ => Request::Open,
         });
     }
@@ -65,17 +62,26 @@ pub fn start() -> Option<async_channel::Receiver<Request>> {
 pub fn stop() {
     unsafe { connect_tray_stop() }
 }
-pub fn reveal() {
-    unsafe { connect_tray_reveal() }
+pub fn closed() {
+    unsafe { connect_tray_closed() }
 }
 pub fn front(window: &Window) {
     if let Some(handle) = native(window) {
         unsafe { connect_window_front(handle) }
     }
 }
-pub fn lean(window: &Window) {
+#[cfg(windows)]
+pub fn hand_front(pid: u32) {
+    unsafe { connect_hand_front(pid) }
+}
+pub fn glass(window: &Window, hangs: bool) {
     if let Some(handle) = native(window) {
-        unsafe { connect_window_lean(handle) }
+        unsafe { connect_panel_glass(handle, hangs as i32) }
+    }
+}
+pub fn place(window: &Window, width: f32, height: f32, first: bool) {
+    if let Some(handle) = native(window) {
+        unsafe { connect_panel_place(handle, width.into(), height.into(), first as i32) }
     }
 }
 pub fn visible(window: &Window) -> bool {
@@ -97,33 +103,4 @@ pub fn busy(value: bool) {
 }
 pub fn update_all(offer: bool) {
     unsafe { connect_tray_update_all(offer as i32) }
-}
-pub fn clear() {
-    unsafe {
-        connect_tray_clear();
-    }
-}
-pub fn device(device: &crate::device::Device, state: &str, update: bool) {
-    use std::ffi::CString;
-    let kind = if device.tv {
-        2
-    } else if device.ipad {
-        1
-    } else {
-        0
-    };
-    let name: String = device
-        .name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(48)
-        .collect();
-    #[cfg(windows)]
-    let name = name.replace('&', "&&");
-    if let (Ok(name), Ok(value)) = (CString::new(name), CString::new(state)) {
-        // Each platform copies the two strings synchronously while building the menu.
-        unsafe {
-            connect_tray_row(kind, name.as_ptr(), value.as_ptr(), update as i32);
-        }
-    }
 }

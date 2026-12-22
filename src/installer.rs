@@ -39,7 +39,7 @@ pub async fn install(
         "Choose a separate signing identity."
     );
     let _guard = lock()?;
-    progress("Looking for your device", None);
+    progress("Finding It", None);
     let mut device = device::reacquire(device).await?;
     ensure!(
         r.supports(&device.os),
@@ -60,8 +60,8 @@ pub async fn install(
     } else if refresh_only {
         bail!("Exia was removed. Automatic renewal stopped.");
     }
-    let package = release::prepare(r, |n| progress("Downloading Exia", Some(n))).await?;
-    progress("Signing for this device", None);
+    let package = release::prepare(r, |n| progress("Downloading", Some(n))).await?;
+    progress("Signing", None);
     let app = &package.bundle;
     let expires = tokio::time::timeout(Duration::from_secs(180), signer.sign(&device, app))
         .await
@@ -90,9 +90,9 @@ pub async fn install(
         before == device.installed(&bundle).await?,
         "The installed app changed. Review it and retry."
     );
-    progress("Installing Exia", None);
+    progress("Installing", None);
     device::transfer(&device, app).await?;
-    progress("Verifying installation", None);
+    progress("Checking", None);
     for _ in 0..5 {
         if let Ok(Some((v, b))) = device.installed(&bundle).await
             && v == r.version

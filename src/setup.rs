@@ -1,19 +1,14 @@
+use crate::panel::{self, Paint};
 use anyhow::{Context as _, Result, bail, ensure};
-use gpui_kit::{
-    assets::IconName,
-    component::{
-        Disableable, Icon,
-        button::{Button, ButtonVariants},
-    },
-    prelude::*,
-    *,
-};
+use gpui_kit::{assets::IconName, prelude::*, *};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fs,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
+    rc::Rc,
     sync::Arc,
 };
 
@@ -164,9 +159,10 @@ fn running_installed() -> bool {
 }
 #[cfg(windows)]
 fn stage(folder: &Path) -> Result<()> {
-    const NOTICES: [(&str, &[u8]); 3] = [
+    const NOTICES: [(&str, &[u8]); 4] = [
         ("LICENSE", include_bytes!("../LICENSE")),
         ("LGPL-2.1.txt", include_bytes!("../licenses/LGPL-2.1.txt")),
+        ("OFL.txt", include_bytes!("../licenses/OFL.txt")),
         ("NOTICES.md", include_bytes!("../licenses/NOTICES.md")),
     ];
     let fail = "Check free space and app folder permissions.";
@@ -291,9 +287,12 @@ fn open(path: &Path, hidden: bool) -> Result<()> {
         if hidden {
             command.arg("--hidden");
         }
-        command
+        let app = command
             .spawn()
             .context("Open Exia Connect from the Start menu.")?;
+        if !hidden {
+            crate::tray::hand_front(app.id());
+        }
     }
     Ok(())
 }
@@ -302,6 +301,7 @@ pub struct Setup {
     busy: bool,
     error: Option<String>,
     done: bool,
+    height: Rc<Cell<f32>>,
 }
 impl Setup {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, error: Option<String>) -> Self {
@@ -317,6 +317,7 @@ impl Setup {
             busy: false,
             error,
             done: false,
+            height: Default::default(),
         }
     }
     fn begin(&mut self, cx: &mut Context<Self>) {
@@ -352,65 +353,70 @@ impl Setup {
 }
 impl Render for Setup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut content = div()
-            .id("install")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(rgb(0))
-            .text_color(rgb(0xffffff))
-            .flex()
-            .flex_col()
-            .items_center()
-            .px_8()
-            .py_6()
-            .gap_5()
-            .child(
-                div()
-                    .size(px(108.))
-                    .flex_none()
-                    .rounded(px(25.))
-                    .border_1()
-                    .border_color(rgb(0x393939))
-                    .overflow_hidden()
-                    .child(img(self.icon.clone()).size_full()),
-            )
-            .child(
-                div()
-                    .text_size(px(28.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Exia Connect"),
-            );
         let label = if self.busy {
             "Installing…"
         } else if self.error.is_some() {
-            "Try again"
+            "Try Again"
         } else {
             "Install"
         };
-        content = content.child(
-            Button::new("install-connect")
-                .label(label)
-                .tab_stop(true)
-                .disabled(self.busy)
-                .primary()
-                .rounded(px(24.))
-                .h(px(48.))
-                .w_full()
-                .flex_none()
-                .on_click(cx.listener(|s, _, _, cx| s.begin(cx))),
-        );
-        if let Some(message) = &self.error {
-            content = content.child(
-                div()
-                    .flex()
+        let turn = self.busy.then(|| panel::spinner(18.).into_any_element());
+        let close = panel::round("close", IconName::X, "Close", 34., false, cx);
+        let body = panel::column()
+            .w_full()
+            .flex_none()
+            .p(px(10.))
+            .child(
+                panel::row().h(px(44.)).pr(px(4.)).justify_end().child(
+                    panel::faded(close, self.busy)
+                        .occlude()
+                        .on_click(|_, _, cx| cx.quit()),
+                ),
+            )
+            .child(
+                panel::column()
                     .items_center()
-                    .gap_2()
-                    .child(Icon::new(IconName::CircleAlert))
-                    .text_size(px(14.))
-                    .text_color(rgb(0xffba8c))
-                    .child(message.clone()),
+                    .gap(px(20.))
+                    .pb(px(24.))
+                    .child(panel::circle(
+                        img(self.icon.clone()).size_full().rounded_full(),
+                        false,
+                        104.,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .line_height(px(30.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Exia Connect"),
+                    ),
+            )
+            .children(self.error.as_ref().map(|e| panel::warning(e).mb(px(8.))))
+            .child(
+                panel::row().child(
+                    panel::wide("install-connect", label, Paint::White, turn, None, cx)
+                        .occlude()
+                        .on_click(cx.listener(|s, _, _, cx| s.begin(cx))),
+                ),
             );
-        }
-        content
+        let last = self.height.clone();
+        div()
+            .on_children_prepainted(move |children, window, _| {
+                let Some(body) = children.first() else { return };
+                let height = f32::from(body.size.height).ceil();
+                let first = last.get() == 0.;
+                if (height - last.get()).abs() >= 1. {
+                    last.set(height);
+                    crate::tray::place(window, panel::WIDTH, height, first);
+                }
+            })
+            .id("install")
+            .window_control_area(WindowControlArea::Drag)
+            .size_full()
+            .bg(panel::shade())
+            .font_family("Geist")
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(panel::white(1.))
+            .child(body)
     }
 }

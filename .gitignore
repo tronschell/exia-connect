@@ -20,6 +20,7 @@
 *.icns
 *.ico
 *.ttf
+!assets/fonts/*.ttf
 *.otf
 
 # Developer credentials, device records and local environment

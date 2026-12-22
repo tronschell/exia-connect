@@ -4,8 +4,8 @@ use std::borrow::Cow;
 gpui_kit::assets::icon_assets!(
     Extra,
     [
-        ArrowUpRight, Clock, CloudOff, Lock, LogOut, Monitor, Power, ShieldCheck, Smartphone,
-        Tablet, Tv, Users
+        ArrowUpRight, Award, CloudOff, CodeXml, Laptop, Lock, LockOpen, LogOut, MessageSquare,
+        Monitor, Plug, Power, ShieldCheck, Smartphone, Tablet, Tv, Users, Wifi, X
     ]
 );
 

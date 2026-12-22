@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use idevice::{
     IdeviceService,
     installation_proxy::InstallationProxyClient,
@@ -267,17 +267,16 @@ async fn inspect(raw: UsbmuxdDevice) -> Result<Option<Device>> {
     }))
 }
 
-// `locked` is what to do about a device on a cable that hasn't trusted this computer yet.
 pub struct Found {
     pub devices: Vec<Device>,
-    pub locked: Option<String>,
+    pub locked: bool,
 }
 
 pub async fn list() -> Result<Found> {
     let service = if cfg!(windows) {
-        "Open Apple Devices for Windows, connect by USB, unlock and tap Trust."
+        "Open Apple Devices so this PC can see your iPhone or iPad."
     } else {
-        "Connect by USB, then unlock your device and click Trust in Finder."
+        "This Mac’s device support isn’t answering. Restart your Mac."
     };
     let usb = timeout(Duration::from_secs(4), async {
         UsbmuxdConnection::default().await?.get_devices().await
@@ -304,17 +303,13 @@ pub async fn list() -> Result<Found> {
         }
     }
     let mut devices = Vec::new();
-    let mut blocked = false;
     let mut locked = false;
     while let Some(result) = work.join_next().await {
         match result {
             Ok((_, Ok(Ok(Some(device))))) => devices.push(device),
             Ok((_, Ok(Ok(None)))) => (),
-            Ok((cable, _)) => {
-                blocked = true;
-                locked |= cable;
-            }
-            Err(_) => blocked = true,
+            Ok((cable, _)) => locked |= cable,
+            Err(_) => (),
         }
     }
     #[cfg(target_os = "macos")]
@@ -366,13 +361,7 @@ pub async fn list() -> Result<Found> {
     }
     devices.sort_by_key(|d| (d.tv, d.ipad, d.id().to_owned(), !d.usb()));
     devices.dedup_by(|a, b| a.id() == b.id());
-    if devices.is_empty() && blocked {
-        bail!(service)
-    }
-    Ok(Found {
-        devices,
-        locked: locked.then(|| service.to_owned()),
-    })
+    Ok(Found { devices, locked })
 }
 
 pub async fn reacquire(device: &Device) -> Result<Device> {
