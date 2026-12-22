@@ -109,11 +109,14 @@ struct Copy {
 struct Plan {
     receipt: Receipt,
     next_attempt: Option<SystemTime>,
+    failed: u32,
 }
 pub type PairReply = tokio::sync::oneshot::Sender<Option<String>>;
-const THREE_DAYS: Duration = Duration::from_secs(3 * 86400);
+// Early enough that a few bad days at Apple don't cost anyone their app.
+pub const RENEW_DAYS: u64 = 5;
+const RENEW_HERE: Duration = Duration::from_secs(RENEW_DAYS * 86400);
 const MINUTE: Duration = Duration::from_secs(60);
-const TWO_DAYS: Duration = Duration::from_secs(2 * 86400);
+const RENEW_ELSEWHERE: Duration = Duration::from_secs((RENEW_DAYS - 1) * 86400);
 const POLL: Duration = Duration::from_secs(3600);
 const FRESH: Duration = Duration::from_secs(15 * 60);
 const RENEWAL_STORE: &str = "com.projectexia.connect.renewals";
@@ -383,6 +386,7 @@ impl Service {
                 Plan {
                     receipt,
                     next_attempt: None,
+                    failed: 0,
                 },
             );
         }
@@ -422,6 +426,7 @@ impl Service {
                                             Plan {
                                                 receipt,
                                                 next_attempt: None,
+                                                failed: 0,
                                             },
                                         );
                                     }
@@ -444,7 +449,7 @@ impl Service {
                                     if self.auto {
                                         renewing.push(notice::key(&d));
                                     }
-                                    let limit = if r.here { THREE_DAYS } else { TWO_DAYS };
+                                    let limit = if r.here { RENEW_HERE } else { RENEW_ELSEWHERE };
                                     if background
                                         && self.auto
                                         && plan.next_attempt.is_none_or(|t| SystemTime::now() >= t)
@@ -487,7 +492,9 @@ impl Service {
             }
             if let Err(e) = self.install(&d, &r.version, Some(r.expires)).await {
                 if let Some(plan) = self.plans.get_mut(d.id()) {
-                    plan.next_attempt = Some(SystemTime::now() + Duration::from_secs(3600));
+                    let wait = 3600 * (1 << plan.failed.min(3));
+                    plan.failed += 1;
+                    plan.next_attempt = Some(SystemTime::now() + Duration::from_secs(wait));
                 }
                 if !e.is::<account::Canceled>() {
                     let reason = crate::friendly::message(&e);
@@ -517,7 +524,16 @@ impl Service {
         password: Zeroizing<String>,
         team: Option<String>,
     ) -> Result<bool> {
-        let mut account = self.login(email.clone(), password.clone()).await?;
+        let account = self.login(email.clone(), password.clone()).await?;
+        Ok(self.signed_in(account, email, password, team).await)
+    }
+    async fn signed_in(
+        &mut self,
+        mut account: Account,
+        email: String,
+        password: Zeroizing<String>,
+        team: Option<String>,
+    ) -> bool {
         let kept = team
             .as_deref()
             .into_iter()
@@ -537,13 +553,20 @@ impl Service {
         self.retry_restore = None;
         self.plans.clear();
         self.scan(false).await;
-        Ok(choose)
+        choose
     }
     async fn restore(&mut self) -> Result<()> {
         let Some(saved) = account::saved_sign_in() else {
             self.retry_restore = None;
             return Ok(());
         };
+        let resumed =
+            tokio::time::timeout(Duration::from_secs(45), Account::resume(&saved.email)).await;
+        if let Ok(Some(account)) = resumed {
+            self.signed_in(account, saved.email, saved.password, saved.team)
+                .await;
+            return Ok(());
+        }
         if let Err(e) = self.sign_in(saved.email, saved.password, saved.team).await {
             let tries = self.retry_restore.take().map_or(0, |(n, _)| n);
             if !e.is::<account::Canceled>() {
@@ -557,14 +580,18 @@ impl Service {
         }
         Ok(())
     }
-    // Apple's developer session expires, so renewals start from a fresh sign-in.
+    // Every sign-in is one Apple can refuse, so sign in again only once the session has ended.
     async fn freshen(&mut self, d: &Device) -> Result<()> {
         if self.signed_at.is_some_and(|t| since(t) < FRESH) {
             return Ok(());
         }
-        let Some(current) = self.signer.as_ref() else {
+        let Some(current) = self.signer.as_mut() else {
             return Ok(());
         };
+        if tokio::time::timeout(Duration::from_secs(30), current.alive()).await == Ok(true) {
+            self.signed_at = Some(SystemTime::now());
+            return Ok(());
+        }
         let Some(saved) =
             account::saved_sign_in().filter(|s| s.email.eq_ignore_ascii_case(current.email()))
         else {
@@ -632,6 +659,7 @@ impl Service {
             Plan {
                 receipt,
                 next_attempt: None,
+                failed: 0,
             },
         );
         if !persisted {

@@ -56,6 +56,10 @@ pub fn message(e: &anyhow::Error) -> String {
     label
 }
 
+pub fn server_down(detail: impl std::fmt::Display) -> bool {
+    detail.to_string().to_ascii_lowercase().contains("anisette")
+}
+
 // Apple's answer to a sign-in. An unknown answer keeps its number, so a report can be traced.
 pub fn sign_in(code: Option<i64>, detail: impl std::fmt::Display) -> anyhow::Error {
     let text = detail.to_string().to_ascii_lowercase();
@@ -79,7 +83,7 @@ pub fn sign_in(code: Option<i64>, detail: impl std::fmt::Display) -> anyhow::Err
         {
             "Apple’s sign-in is busy. Try again in a few minutes."
         }
-        None if text.contains("anisette") => {
+        None if server_down(&text) => {
             "The sign-in service isn’t answering. Try again in a few minutes."
         }
         None if text.contains("error sending request") => {

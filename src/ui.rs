@@ -4,7 +4,7 @@ use crate::{
     notice::{self, Known},
     panel::{self, Paint, column, icon, row, spinner, state, tick, white},
     release::{Release, Transfer},
-    service::{self, Action, Config, Event, PairReply, Pending, Row},
+    service::{self, Action, Config, Event, PairReply, Pending, RENEW_DAYS, Row},
 };
 use gpui_kit::{
     assets::IconName,
@@ -598,7 +598,7 @@ impl View {
     fn due(&self, entry: &Row) -> bool {
         match self.state(entry) {
             State::Update => true,
-            State::Renew => entry.installed.is_some() && days(entry).is_none_or(|n| n <= 3),
+            State::Renew => entry.installed.is_some() && days(entry).is_none_or(|n| n <= RENEW_DAYS),
             _ => false,
         }
     }
@@ -736,7 +736,7 @@ impl View {
         };
         match release.compare(v, b) {
             Ok(Ordering::Greater) => State::Update,
-            Ok(Ordering::Equal) if !self.auto || days(entry).is_none_or(|n| n <= 3) => State::Renew,
+            Ok(Ordering::Equal) if !self.auto || days(entry).is_none_or(|n| n <= RENEW_DAYS) => State::Renew,
             Ok(_) => State::Current,
             Err(_) => State::Unknown,
         }
@@ -1229,8 +1229,8 @@ impl View {
                             "Apple registers this device and Exia’s App ID".into(),
                         ),
                         (IconName::Award, "Apple may issue a development certificate".into()),
-                        (IconName::RefreshCw, "Renews itself with 3 days left".into()),
-                        (IconName::Globe, "Signs in through isideload and ani.iloader.app".into()),
+                        (IconName::RefreshCw, "Renews itself with 5 days left".into()),
+                        (IconName::Globe, "Signs in through isideload and a public identity server".into()),
                     ])
                     .mt(px(8.)),
                 )
@@ -1320,7 +1320,7 @@ impl View {
                 panel::setting(
                     IconName::RefreshCw,
                     "Auto-Renew",
-                    Some("With 3 days left".into()),
+                    Some("With 5 days left".into()),
                     true,
                 )
                 .child(auto),

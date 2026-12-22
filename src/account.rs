@@ -1,10 +1,16 @@
 use crate::device::Device;
+use crate::identity::Settings;
 use crate::release::BASE;
 use anyhow::{Context, Result, ensure};
 use isideload::{
     SideloadError,
-    anisette::remote_v3::{ANISETTE_STATE_KEY, RemoteV3AnisetteProvider},
-    auth::apple_account::{AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse},
+    anisette::{AnisetteDataGenerator, AnisetteProvider, remote_v3::ANISETTE_STATE_KEY},
+    auth::{
+        apple_account::{
+            AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
+        },
+        grandslam::GrandSlam,
+    },
     dev::developer_session::{
         DeveloperSession, DeveloperTeam, DevicesApi, TeamsApi,
     },
@@ -46,8 +52,6 @@ fn keyring() -> Box<KeyringStorage> {
 // Since Dec 22, 2026 Apple refuses about half of all newly made machine identities, and always
 // answers the same for one identity, before it looks at the password. Another one gets through.
 // Refused tries don't count toward locking the account.
-const MACHINE_REFUSED: [i64; 2] = [-29004, -22410];
-const MACHINES: u32 = 10;
 fn apple_code(e: &rootcause::Report) -> Option<i64> {
     e.iter_reports()
         .find_map(|r| match r.downcast_current_context::<SideloadError>()? {
@@ -102,9 +106,42 @@ pub fn save_sign_in(email: &str, password: &str, team: Option<&str>) -> bool {
     })
 }
 pub fn forget_sign_in() -> bool {
-    KeyringStorage::new(SIGN_IN.into())
-        .delete(SIGN_IN_KEY)
-        .is_ok()
+    let store = KeyringStorage::new(SIGN_IN.into());
+    let session = store.delete(SESSION_KEY).is_ok();
+    store.delete(SIGN_IN_KEY).is_ok() && session
+}
+
+// Apple's answer to a sign-in. Kept beside the password, it saves a new sign-in at every launch.
+const SESSION_KEY: &str = "apple-session";
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Session {
+    email: String,
+    adsid: String,
+    token: String,
+}
+impl Session {
+    fn save(&self) {
+        if let Ok(data) = serde_json::to_vec(self).map(Zeroizing::new) {
+            let _ = KeyringStorage::new(SIGN_IN.into()).store_data(SESSION_KEY, &data);
+        }
+    }
+    fn saved(email: &str) -> Option<Self> {
+        let data = KeyringStorage::new(SIGN_IN.into())
+            .retrieve_data(SESSION_KEY)
+            .ok()?
+            .map(Zeroizing::new)?;
+        serde_json::from_slice::<Self>(&data)
+            .ok()
+            .filter(|s| s.email.eq_ignore_ascii_case(email))
+    }
+    fn open(self, client: Arc<GrandSlam>, identity: AnisetteDataGenerator) -> DeveloperSession {
+        let token = AppToken {
+            token: self.token,
+            duration: 0,
+            expiry: 0,
+        };
+        DeveloperSession::new(token, self.adsid, client, identity)
+    }
 }
 
 // The person closed the verification step. Nothing went wrong, so nothing is reported.
@@ -125,11 +162,13 @@ impl Account {
     ) -> Result<Self> {
         let canceled = Arc::new(AtomicBool::new(false));
         let asked = AtomicBool::new(false);
+        let settings = Settings::load().await;
+        let mut server = settings.server(0).await;
         let mut attempt = 1;
         let mut account = loop {
-            let provider = RemoteV3AnisetteProvider::default_provider()
-                .map_err(|_| anyhow::anyhow!("Signing service unavailable."))?
-                .set_storage(keyring());
+            let provider = settings
+                .provider(server, keyring())
+                .map_err(|_| anyhow::anyhow!("Signing service unavailable."))?;
             let flag = canceled.clone();
             let refused = match AppleAccount::builder(&email)
                 .anisette_provider(provider)
@@ -158,18 +197,64 @@ impl Account {
             }
             let code = apple_code(&refused);
             let again = !asked.load(Ordering::Relaxed)
-                && code.is_some_and(|c| MACHINE_REFUSED.contains(&c))
-                && attempt < MACHINES
-                && keyring().delete(ANISETTE_STATE_KEY).is_ok();
+                && match code {
+                    Some(c) => {
+                        settings.refused.contains(&c)
+                            && attempt < settings.tries
+                            && keyring().delete(ANISETTE_STATE_KEY).is_ok()
+                    }
+                    None => {
+                        let next = server + 1;
+                        let down = crate::friendly::server_down(&refused)
+                            && next < settings.servers.len();
+                        if down {
+                            server = settings.server(next).await;
+                        }
+                        down
+                    }
+                };
             if !again {
                 return Err(crate::friendly::sign_in(code, &refused));
             }
             attempt += 1;
         };
         drop(secret);
-        let mut session = DeveloperSession::from_account(&mut account)
+        let token = account
+            .get_app_token("xcode.auth")
             .await
             .map_err(|e| crate::friendly::sign_in(apple_code(&e), &e))?;
+        let adsid = account
+            .spd
+            .as_ref()
+            .and_then(|d| d.get("adsid")?.as_string())
+            .context("Couldn’t sign in to Apple. Try again in a few minutes.")?
+            .to_owned();
+        let kept = Session {
+            email: email.clone(),
+            adsid,
+            token: token.token,
+        };
+        kept.save();
+        let session = kept.open(account.grandslam_client, account.anisette_generator);
+        Self::open(session, email).await
+    }
+    // Apple decides how long a session lasts, so ask Apple instead of guessing.
+    pub async fn resume(email: &str) -> Option<Self> {
+        let kept = Session::saved(email)?;
+        let settings = Settings::load().await;
+        let server = settings.server(0).await;
+        let provider = settings.provider(server, keyring()).ok()?;
+        let info = provider.get_client_info().await.ok()?;
+        let client = Arc::new(GrandSlam::new(info, false, None).await.ok()?);
+        let identity = AnisetteDataGenerator::new(Arc::new(tokio::sync::RwLock::new(provider)));
+        Self::open(kept.open(client, identity), email.to_owned())
+            .await
+            .ok()
+    }
+    pub async fn alive(&mut self) -> bool {
+        self.session.list_teams().await.is_ok_and(|t| !t.is_empty())
+    }
+    async fn open(mut session: DeveloperSession, email: String) -> Result<Self> {
         let teams = session
             .list_teams()
             .await
