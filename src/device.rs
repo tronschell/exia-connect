@@ -3,11 +3,15 @@ use idevice::{
     IdeviceService,
     installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
+    misagent::MisagentClient,
     provider::IdeviceProvider,
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice},
 };
 use plist::Value;
-use std::time::Duration;
+use std::{
+    cmp::Ordering,
+    time::{Duration, SystemTime},
+};
 use tokio::time::timeout;
 
 #[derive(Clone, Debug)]
@@ -94,6 +98,142 @@ impl Device {
         .await
         .context("Unlock your device and reconnect it to check Exia.")?
     }
+    pub async fn found(&self) -> Result<Option<(String, (String, String))>> {
+        if self.link.is_some() {
+            return crate::tv::found(self).await;
+        }
+        #[cfg(target_os = "macos")]
+        if self.handle.is_none() {
+            let record = core_device(&["device", "info", "apps", "--device", self.id()])?;
+            let apps = record["apps"]
+                .as_array()
+                .context("Unable to read installed apps.")?;
+            return Ok(newest(apps.iter().filter_map(|v| {
+                Some((
+                    v["bundleIdentifier"].as_str()?.to_owned(),
+                    (
+                        v["version"].as_str()?.to_owned(),
+                        v["bundleVersion"].as_str()?.to_owned(),
+                    ),
+                ))
+            })));
+        }
+        timeout(Duration::from_secs(12), async {
+            let mut proxy = InstallationProxyClient::connect(&self.provider()?).await?;
+            browse(&mut proxy).await
+        })
+        .await
+        .context("Unlock your device and reconnect it to check Exia.")?
+    }
+    pub async fn expires(&self, bundle: &str) -> Result<Option<SystemTime>> {
+        if self.link.is_some() {
+            return crate::tv::expires(self, bundle).await;
+        }
+        #[cfg(target_os = "macos")]
+        if self.handle.is_none() {
+            let record = core_device(&[
+                "device",
+                "profile",
+                "list",
+                "--device",
+                self.id(),
+                "--type",
+                "provisioning",
+            ])?;
+            let name = format!(": {bundle}");
+            return Ok(record["provisioningProfiles"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["name"].as_str().is_some_and(|n| n.ends_with(&name)))
+                .filter_map(|p| {
+                    let (date, _) = p["expirationDate"].as_str()?.split_once(['.', 'Z'])?;
+                    plist::Date::from_xml_format(&format!("{date}Z"))
+                        .ok()
+                        .map(SystemTime::from)
+                })
+                .max());
+        }
+        timeout(Duration::from_secs(12), async {
+            let mut agent = MisagentClient::connect(&self.provider()?).await?;
+            Ok(latest_profile(&agent.copy_all().await?, bundle))
+        })
+        .await
+        .context("Unlock your device and reconnect it to check Exia.")?
+    }
+}
+
+fn signed(bundle: &str) -> bool {
+    bundle
+        .strip_prefix(crate::release::BASE)
+        .and_then(|v| v.strip_prefix('.'))
+        .is_some_and(|team| {
+            team.len() == 10
+                && team
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+}
+
+fn newest(
+    apps: impl Iterator<Item = (String, (String, String))>,
+) -> Option<(String, (String, String))> {
+    apps.filter(|(bundle, _)| signed(bundle)).max_by(|a, b| {
+        crate::release::order(&a.1, &b.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.0.cmp(&a.0))
+    })
+}
+
+pub async fn browse(
+    proxy: &mut InstallationProxyClient,
+) -> Result<Option<(String, (String, String))>> {
+    let mut options = plist::Dictionary::new();
+    options.insert("ApplicationType".into(), "User".into());
+    options.insert(
+        "ReturnAttributes".into(),
+        Value::Array(
+            [
+                "CFBundleIdentifier",
+                "CFBundleShortVersionString",
+                "CFBundleVersion",
+            ]
+            .map(Value::from)
+            .to_vec(),
+        ),
+    );
+    let apps = proxy.browse(Some(options.into())).await?;
+    Ok(newest(apps.iter().filter_map(|app| {
+        let app = app.as_dictionary()?;
+        let key = |name: &str| app.get(name).and_then(Value::as_string).map(str::to_owned);
+        Some((
+            key("CFBundleIdentifier")?,
+            (key("CFBundleShortVersionString")?, key("CFBundleVersion")?),
+        ))
+    })))
+}
+
+pub fn latest_profile(profiles: &[Vec<u8>], bundle: &str) -> Option<SystemTime> {
+    let find = |data: &[u8], mark: &[u8]| data.windows(mark.len()).position(|w| w == mark);
+    profiles
+        .iter()
+        .filter_map(|data| {
+            let start = find(data, b"<?xml")?;
+            let end = start + find(&data[start..], b"</plist>")? + b"</plist>".len();
+            let profile: Value = plist::from_bytes(&data[start..end]).ok()?;
+            let profile = profile.as_dictionary()?;
+            let (_, id) = profile
+                .get("Entitlements")?
+                .as_dictionary()?
+                .get("application-identifier")?
+                .as_string()?
+                .split_once('.')?;
+            (id == bundle)
+                .then(|| profile.get("ExpirationDate")?.as_date())
+                .flatten()
+                .map(SystemTime::from)
+        })
+        .max()
 }
 
 async fn inspect(raw: UsbmuxdDevice) -> Result<Option<Device>> {

@@ -9,6 +9,7 @@ use idevice::{
     amfi::AmfiClient,
     installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
+    misagent::MisagentClient,
     remote_pairing::{
         PeerDevice, RemotePairingClient, RpPairingFile, RpPairingSocket,
         connect_tls_psk_tunnel_native,
@@ -24,7 +25,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::{Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{net::TcpStream, time::timeout};
 
@@ -387,6 +388,21 @@ pub async fn installed(device: &Device, bundle: &str) -> Result<Option<(String, 
             .context("Could not confirm the installed build.")
     };
     Ok(Some((key("CFBundleShortVersionString")?, key("CFBundleVersion")?)))
+}
+
+pub async fn found(device: &Device) -> Result<Option<(String, (String, String))>> {
+    let mut proxy: InstallationProxyClient = connect(device).await?;
+    timeout(Duration::from_secs(12), crate::device::browse(&mut proxy))
+        .await
+        .context("Wake your Apple TV to check Exia.")?
+}
+
+pub async fn expires(device: &Device, bundle: &str) -> Result<Option<SystemTime>> {
+    let mut agent: MisagentClient = connect(device).await?;
+    let profiles = timeout(Duration::from_secs(12), agent.copy_all())
+        .await
+        .context("Wake your Apple TV to check Exia.")??;
+    Ok(crate::device::latest_profile(&profiles, bundle))
 }
 
 pub async fn transfer(device: &Device, app: &Path) -> Result<()> {

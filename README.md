@@ -1,6 +1,6 @@
 # Exia Connect
 
-[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.1.8/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.1.8/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.1.8)
+[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.1.9/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.1.9/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.1.9)
 
 Exia Connect is a macOS and Windows utility for installing and updating Exia on Apple devices. Keep it in the menu bar or system tray to track downloads, check for updates and automatically renew signatures.
 
@@ -14,13 +14,13 @@ Exia Connect is a macOS and Windows utility for installing and updating Exia on 
 
 ## Get started
 
-These are preview builds. The Mac installer (0.1.8) is signed and notarized. The Windows installer (0.1.8) is unsigned. From 0.1.3 on, an installed Connect downloads new versions in the background and replaces itself when nothing is installing.
+These are preview builds. The Mac installer (0.1.9) is signed and notarized. The Windows installer (0.1.9) is unsigned. From 0.1.3 on, an installed Connect downloads new versions in the background and replaces itself when nothing is installing.
 
 Open the installer and click **Install**. Connect your iPhone or iPad by USB, tap **Trust**, then choose **Install Exia**. Windows needs Apple Devices.
 
 For Apple TV, keep the TV and computer on the same network. On Windows, open Settings › Remotes and Devices › Remote App and Devices on the TV, choose **Pair** in Connect and enter the code the TV shows. On a Mac, pair the TV in Xcode.
 
-The version under each button comes from the same release feed as the [website](https://projectexia.com/). Connect downloads the player separately and checks GitHub releases for its own updates. It verifies each download against the release’s SHA256SUMS.txt, and on a Mac also checks the Developer ID signature and notarization before replacing itself. Signing requires an Apple Account and uses [isideload](https://github.com/nab138/isideload) with `ani.iloader.app` for authentication metadata. Connect saves your Apple Account email and password only in the macOS Keychain or Windows Credential Manager, never in a file and never on an Exia server, so renewals sign in again without asking. Sign out deletes them. Auto-renewal requires a reachable device. Update All updates or renews every connected device that already runs Exia, one after another. Connect notifies you 3 days and 1 day before Exia expires on a device it can’t renew right then, when it couldn’t renew, and when a new Exia version is out; turn Notifications off in Options (⋯).
+The version under each button comes from the same release feed as the [website](https://projectexia.com/). Connect downloads the player separately and checks GitHub releases for its own updates. It verifies each download against the release’s SHA256SUMS.txt, and on a Mac also checks the Developer ID signature and notarization before replacing itself. Signing requires an Apple Account and uses [isideload](https://github.com/nab138/isideload) with `ani.iloader.app` for authentication metadata. Connect saves your Apple Account email and password only in the macOS Keychain or Windows Credential Manager, never in a file and never on an Exia server, so renewals sign in again without asking. Sign out deletes them. Auto-renewal requires a reachable device. Connect recognizes Exia on a device no matter which computer installed it and reads the days left from the device, so a Mac and a PC signed in with the same Apple Account can both keep it renewed. Update All updates or renews every connected device that already runs Exia, one after another. Connect notifies you 3 days and 1 day before Exia expires on a device it can’t renew right then, when it couldn’t renew, and when a new Exia version is out; turn Notifications off in Options (⋯).
 
 To build from source, install Rust and run `cargo run --locked`.
 

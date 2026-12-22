@@ -43,14 +43,22 @@ impl Config {
 
 pub struct Row {
     pub device: Device,
+    pub bundle: Option<String>,
     pub installed: Option<(String, String)>,
     pub expires: Option<SystemTime>,
     pub blocked: bool,
 }
+#[derive(Clone)]
+pub struct Pending {
+    pub device: Device,
+    pub release: Release,
+    pub bundle: Option<String>,
+    pub verb: &'static str,
+}
 pub enum Action {
     Check,
     Restore,
-    Login(String, Zeroizing<String>, Option<(Device, Release)>),
+    Login(String, Zeroizing<String>, Option<Pending>),
     SignOut,
     Team(usize),
     Install(Device, Release),
@@ -82,6 +90,21 @@ pub enum Event {
 struct Receipt {
     version: Release,
     expires: SystemTime,
+    #[serde(default = "here")]
+    here: bool,
+}
+fn team_of(bundle: &str) -> Option<&str> {
+    bundle.rsplit('.').next()
+}
+fn here() -> bool {
+    true
+}
+#[derive(Clone)]
+struct Copy {
+    bundle: String,
+    version: (String, String),
+    expires: Option<SystemTime>,
+    read: SystemTime,
 }
 struct Plan {
     receipt: Receipt,
@@ -89,6 +112,8 @@ struct Plan {
 }
 pub type PairReply = tokio::sync::oneshot::Sender<Option<String>>;
 const THREE_DAYS: Duration = Duration::from_secs(3 * 86400);
+const MINUTE: Duration = Duration::from_secs(60);
+const TWO_DAYS: Duration = Duration::from_secs(2 * 86400);
 const POLL: Duration = Duration::from_secs(3600);
 const FRESH: Duration = Duration::from_secs(15 * 60);
 const RENEWAL_STORE: &str = "com.projectexia.connect.renewals";
@@ -132,6 +157,7 @@ struct Service {
     last_check: Option<SystemTime>,
     online: bool,
     plans: HashMap<String, Plan>,
+    copies: HashMap<String, Copy>,
     auto: bool,
     updating: Option<String>,
     update_failed: Arc<AtomicBool>,
@@ -175,6 +201,7 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
                 last_check: None,
                 online: false,
                 plans: HashMap::new(),
+                copies: HashMap::new(),
                 updating: None,
                 update_failed: Arc::new(AtomicBool::new(false)),
                 notices: Notices::load(),
@@ -301,6 +328,61 @@ impl Service {
             }
         });
     }
+    async fn copy(&mut self, d: &Device) -> Result<Option<Copy>> {
+        let found = match self.signer.as_ref().map(|s| s.bundle()) {
+            Some(bundle) => d.installed(&bundle).await?.map(|v| (bundle, v)),
+            None => d.found().await?,
+        };
+        let Some((bundle, version)) = found else {
+            self.copies.remove(d.id());
+            return Ok(None);
+        };
+        if let Some(copy) = self.copies.get(d.id()).filter(|c| {
+            c.bundle == bundle && c.version == version && since(c.read) < FRESH
+        }) {
+            return Ok(Some(copy.clone()));
+        }
+        let expires = d.expires(&bundle).await.unwrap_or_default();
+        let copy = Copy {
+            bundle,
+            version,
+            expires,
+            read: SystemTime::now(),
+        };
+        self.copies.insert(d.id.clone(), copy.clone());
+        Ok(Some(copy))
+    }
+    fn adopt(&mut self, d: &Device, copy: &Copy) {
+        let Some(expires) = copy.expires else { return };
+        let (v, b) = &copy.version;
+        let receipt = match self.plans.get(d.id()) {
+            Some(plan) if expires > plan.receipt.expires + MINUTE => {
+                Some(plan.receipt.version.clone())
+            }
+            Some(_) => None,
+            None => self
+                .current
+                .for_device(d)
+                .filter(|r| r.version == *v && r.build == *b)
+                .cloned(),
+        };
+        if let Some(version) = receipt {
+            let receipt = Receipt {
+                version,
+                expires,
+                here: false,
+            };
+            save(&copy.bundle, d, Some(&receipt));
+            self.notices.forget(d);
+            self.plans.insert(
+                d.id.clone(),
+                Plan {
+                    receipt,
+                    next_attempt: None,
+                },
+            );
+        }
+    }
     async fn scan(&mut self, background: bool) {
         let mut rows = vec![];
         let mut due = vec![];
@@ -309,69 +391,76 @@ impl Service {
             Ok(found) => {
                 for d in found.devices {
                     let mut blocked = false;
+                    let mut bundle = None;
                     let mut installed = None;
                     let mut expires = None;
                     let id = d.id();
-                    if let Some(signer) = &self.signer
-                        && !d.pairing()
-                    {
-                        let bundle = signer.bundle();
-                        match d.installed(&bundle).await {
-                            Ok(found) => {
-                                installed = found;
-                                // Exia was deleted from this device, so nothing is left to remind about.
-                                if installed.is_none()
-                                    && !self.plans.contains_key(id)
-                                    && self.notices.knows(&d)
-                                    && saved(&bundle, &d).is_some()
+                    if !d.pairing() {
+                        match self.copy(&d).await {
+                            Ok(None) => {
+                                if let Some(signer) = &self.signer
+                                    && (self.plans.remove(id).is_some()
+                                        || self.notices.knows(&d)
+                                            && saved(&signer.bundle(), &d).is_some())
                                 {
-                                    save(&bundle, &d, None);
+                                    save(&signer.bundle(), &d, None);
                                     self.notices.forget(&d);
                                 }
-                                if installed.is_some()
-                                    && !self.plans.contains_key(id)
-                                    && let Some(receipt) = saved(&bundle, &d)
-                                {
-                                    self.plans.insert(
-                                        id.into(),
-                                        Plan {
-                                            receipt,
-                                            next_attempt: None,
-                                        },
-                                    );
+                            }
+                            Ok(Some(copy)) => {
+                                expires = copy.expires;
+                                if self.signer.is_some() {
+                                    if !self.plans.contains_key(id)
+                                        && let Some(receipt) = saved(&copy.bundle, &d)
+                                    {
+                                        self.plans.insert(
+                                            id.into(),
+                                            Plan {
+                                                receipt,
+                                                next_attempt: None,
+                                            },
+                                        );
+                                    }
+                                    if self.plans.get(id).is_some_and(|p| {
+                                        let r = &p.receipt.version;
+                                        (&r.version, &r.build) != (&copy.version.0, &copy.version.1)
+                                    }) {
+                                        self.plans.remove(id);
+                                        save(&copy.bundle, &d, None);
+                                        self.notices.forget(&d);
+                                    }
+                                    self.adopt(&d, &copy);
                                 }
                                 if let Some(plan) = self.plans.get(id) {
                                     let r = &plan.receipt;
-                                    if installed.as_ref().is_some_and(|(v, b)| {
-                                        *v == r.version.version && *b == r.version.build
-                                    }) {
-                                        expires = Some(r.expires);
+                                    expires = Some(r.expires);
+                                    if r.here {
                                         self.notices.record(&d, &r.version, r.expires);
-                                        if self.auto {
-                                            renewing.push(Notices::renewable_key(&d));
-                                        }
-                                        if background
-                                            && self.auto
-                                            && plan.next_attempt.is_none_or(|t| SystemTime::now() >= t)
-                                            && r.expires
-                                                .duration_since(SystemTime::now())
-                                                .unwrap_or_default()
-                                                <= THREE_DAYS
-                                        {
-                                            due.push((d.clone(), r.clone()));
-                                        }
-                                    } else {
-                                        self.plans.remove(id);
-                                        save(&bundle, &d, None);
-                                        self.notices.forget(&d);
+                                    }
+                                    if self.auto {
+                                        renewing.push(Notices::renewable_key(&d));
+                                    }
+                                    let limit = if r.here { THREE_DAYS } else { TWO_DAYS };
+                                    if background
+                                        && self.auto
+                                        && plan.next_attempt.is_none_or(|t| SystemTime::now() >= t)
+                                        && r.expires
+                                            .duration_since(SystemTime::now())
+                                            .unwrap_or_default()
+                                            <= limit
+                                    {
+                                        due.push((d.clone(), r.clone()));
                                     }
                                 }
+                                bundle = Some(copy.bundle);
+                                installed = Some(copy.version);
                             }
                             Err(_) => blocked = true,
                         }
                     }
                     rows.push(Row {
                         device: d,
+                        bundle,
                         installed,
                         expires,
                         blocked,
@@ -385,6 +474,13 @@ impl Service {
         self.notices
             .due(&renewing, self.auto && self.signer.is_some());
         for (d, r) in due {
+            self.copies.remove(d.id());
+            if let Ok(Some(copy)) = self.copy(&d).await
+                && copy.expires.is_some_and(|t| t > r.expires + MINUTE)
+            {
+                self.adopt(&d, &copy);
+                continue;
+            }
             if let Err(e) = self.install(&d, &r.version, Some(r.expires)).await {
                 if let Some(plan) = self.plans.get_mut(d.id()) {
                     plan.next_attempt = Some(SystemTime::now() + Duration::from_secs(3600));
@@ -416,7 +512,11 @@ impl Service {
         team: Option<String>,
     ) -> Result<bool> {
         let mut account = self.login(email.clone(), password.clone()).await?;
-        let kept = team.as_deref().is_some_and(|id| account.select_team(id));
+        let kept = team
+            .as_deref()
+            .into_iter()
+            .chain(self.copies.values().filter_map(|c| team_of(&c.bundle)))
+            .any(|id| account.select_team(id));
         let teams = account.teams();
         let choose = teams.len() > 1 && !kept;
         if !account::save_sign_in(&email, &password, Some(account.team_id())) {
@@ -516,7 +616,9 @@ impl Service {
         let receipt = Receipt {
             version: r.clone(),
             expires,
+            here: true,
         };
+        self.copies.remove(d.id());
         let persisted = save(&signer.bundle(), d, Some(&receipt));
         self.notices.record(d, r, expires);
         self.plans.insert(
@@ -536,6 +638,7 @@ impl Service {
     async fn handle(&mut self, action: Action) -> Result<()> {
         match action {
             Action::Check => {
+                self.copies.clear();
                 self.check().await;
                 self.scan(false).await;
             }
@@ -547,15 +650,35 @@ impl Service {
                 self.restore().await?
             }
             Action::Login(email, password, pending) => {
-                let team = account::saved_sign_in()
-                    .filter(|s| s.email.eq_ignore_ascii_case(&email))
-                    .and_then(|s| s.team);
+                let shown = pending.as_ref().and_then(|p| p.bundle.clone());
+                let team = shown
+                    .as_deref()
+                    .and_then(team_of)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        account::saved_sign_in()
+                            .filter(|s| s.email.eq_ignore_ascii_case(&email))
+                            .and_then(|s| s.team)
+                    });
                 let choose = self.sign_in(email, password, team).await?;
-                if !choose && let Some((d, r)) = pending {
+                if let Some(p) = pending
+                    && (!choose || shown.is_some())
+                {
                     let bundle = self.signer.as_ref().unwrap().bundle();
-                    // The first click authorizes only a new install, never a silent app update.
-                    if d.installed(&bundle).await?.is_none() {
-                        self.install(&d, &r, None).await?;
+                    // The first click authorizes what its button said, never a silent app update.
+                    let agreed = match &shown {
+                        Some(b) => {
+                            ensure!(
+                                *b == bundle,
+                                "Exia on {} was installed with another Apple Account. Sign in with that one to update it.",
+                                p.device.name
+                            );
+                            true
+                        }
+                        None => p.device.installed(&bundle).await?.is_none(),
+                    };
+                    if agreed {
+                        self.install(&p.device, &p.release, None).await?;
                         self.scan(false).await;
                     }
                 }
