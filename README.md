@@ -5,11 +5,11 @@
 Exia Connect is a macOS and Windows utility for installing and updating Exia on Apple devices. It lives in the menu bar or taskbar: click its icon and your devices drop down on glass, with downloads, updates and automatic signature renewals.
 
 <p align="center">
-  <img src="docs/devices.jpg" width="51%" alt="The Exia Connect panel under the Mac menu bar, listing devices with an update, a download and days left">
+  <img src="docs/devices.jpg" width="48%" alt="Exia Connect on a Mac: the panel under its menu bar icon, with an iPhone downloading an update at 62%, an iPad to update, an Apple TV that is up to date, an iPhone to plug in and Exia for Mac">
   &nbsp;
-  <img src="docs/menu.jpg" width="40%" alt="The Settings page of the Exia Connect panel">
+  <img src="docs/menu.jpg" width="48%" alt="Exia Connect Settings on a Mac: Auto-Renew, Notifications, the signed-in Apple Account, Add a Device and Quit">
   <br>
-  <sub>Design previews with example devices</sub>
+  <sub>Exia Connect on macOS with example devices</sub>
 </p>
 
 ## Get started
