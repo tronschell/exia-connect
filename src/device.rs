@@ -13,7 +13,7 @@ use plist::Value;
 use std::{
     cmp::Ordering,
     borrow::Cow,
-    net::{SocketAddr, SocketAddrV6},
+    net::{IpAddr, SocketAddr, SocketAddrV6},
     pin::Pin,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -430,6 +430,45 @@ async fn direct(id: String, addr: SocketAddr) -> Option<Device> {
     dial(addr, 1).await.ok()?;
     let found = timeout(Duration::from_secs(6), inspect(Handle::Direct(id, addr)));
     found.await.ok()?.ok()?
+}
+pub fn pick(addresses: impl Iterator<Item = IpAddr>) -> Option<IpAddr> {
+    let all: Vec<IpAddr> = addresses.collect();
+    all.iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| {
+            all.iter()
+                .find(|a| matches!(a, IpAddr::V6(v) if !v.is_unicast_link_local()))
+        })
+        .copied()
+}
+pub async fn locate(ids: Vec<String>, found: mpsc::Sender<Seen>) {
+    let Ok(daemon) = mdns_sd::ServiceDaemon::new() else {
+        return;
+    };
+    let search = async {
+        let events = daemon.browse("_apple-mobdev2._tcp.local.").ok()?;
+        let mut tried = vec![];
+        while let Ok(event) = events.recv_async().await {
+            let mdns_sd::ServiceEvent::ServiceResolved(s) = event else {
+                continue;
+            };
+            let addr = pick(s.addresses.iter().map(|a| a.to_ip_addr()));
+            let Some(addr) = addr.filter(|a| !tried.contains(a)) else {
+                continue;
+            };
+            tried.push(addr);
+            let addr = SocketAddr::new(addr, LOCKDOWN);
+            for id in &ids {
+                if direct(id.clone(), addr).await.is_some() {
+                    found.send((id.clone(), Some(addr))).await.ok()?;
+                    break;
+                }
+            }
+        }
+        Some(())
+    };
+    let _ = timeout(Duration::from_secs(8), search).await;
+    let _ = daemon.shutdown();
 }
 pub async fn directly(met: Vec<Device>) -> Vec<Device> {
     let mut work = JoinSet::new();

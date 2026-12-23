@@ -20,7 +20,7 @@ struct Met {
     name: String,
     os: String,
     ipad: bool,
-    addr: SocketAddr,
+    addr: Option<SocketAddr>,
 }
 
 pub struct Wireless {
@@ -65,7 +65,7 @@ impl Wireless {
         let met = self.store.met.iter().filter(|_| self.store.on);
         met.map(|m| Device {
             id: m.id.clone(),
-            handle: Some(Handle::Direct(m.id.clone(), m.addr)),
+            handle: m.addr.map(|a| Handle::Direct(m.id.clone(), a)),
             beat: None,
             awake: None,
             name: m.name.clone(),
@@ -76,7 +76,9 @@ impl Wireless {
         })
         .collect()
     }
-    pub fn meet(&mut self, d: &Device, addr: SocketAddr) {
+    pub fn meet(&mut self, d: &Device, addr: Option<SocketAddr>) {
+        let before = self.store.met.iter().find(|m| m.id == d.id);
+        let addr = addr.or(before.and_then(|m| m.addr));
         let met = Met {
             id: d.id.clone(),
             name: d.name.clone(),
@@ -91,8 +93,8 @@ impl Wireless {
         }
     }
     pub fn moved(&mut self, id: &str, addr: SocketAddr) {
-        if let Some(met) = self.store.met.iter_mut().find(|m| m.id == id && m.addr != addr) {
-            met.addr = addr;
+        if let Some(met) = self.store.met.iter_mut().find(|m| m.id == id && m.addr != Some(addr)) {
+            met.addr = Some(addr);
             self.save();
         }
     }

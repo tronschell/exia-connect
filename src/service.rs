@@ -199,6 +199,8 @@ struct Service {
     copies: HashMap<String, Copy>,
     ready: HashMap<String, Ready>,
     seen: HashMap<String, SocketAddr>,
+    found: Option<tokio::sync::mpsc::Sender<device::Seen>>,
+    sought: Option<SystemTime>,
     auto: bool,
     updating: Option<String>,
     update_failed: Arc<AtomicBool>,
@@ -246,6 +248,8 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
                 copies: HashMap::new(),
                 ready: HashMap::new(),
                 seen: HashMap::new(),
+                found: None,
+                sought: None,
                 updating: None,
                 update_failed: Arc::new(AtomicBool::new(false)),
                 notices: Notices::load(),
@@ -279,6 +283,7 @@ impl Service {
     }
     async fn run(&mut self, inbox: Receiver<Action>) {
         let (found, mut arrivals) = tokio::sync::mpsc::channel(16);
+        self.found = Some(found.clone());
         let watch = device::watch(found);
         tokio::pin!(watch);
         let mut timer = tokio::time::interval(Duration::from_secs(12));
@@ -310,9 +315,13 @@ impl Service {
                     }
                     self.scan(true).await;
                     self.ahead().await;
+                    self.seek();
                 }
                 _=OPENED.notified()=>{
-                    if self.last_check.is_some() {self.scan(true).await;}
+                    if self.last_check.is_some() {
+                        self.scan(true).await;
+                        self.seek();
+                    }
                 },
                 _=hunt.tick(), if !self.hunted().is_empty()=>{self.hunt().await;},
                 _=&mut watch=>(),
@@ -320,14 +329,32 @@ impl Service {
         }
     }
     async fn arrived(&mut self, found: Vec<device::Seen>) {
+        let mut ids = vec![];
         for (id, addr) in found {
             if let Some(addr) = addr {
                 self.wireless.moved(&id, addr);
-                self.seen.insert(id, addr);
+                self.seen.insert(id.clone(), addr);
             }
+            ids.push(id);
         }
         if !self.hunt().await {
-            self.scan(true).await;
+            let mut met = self.wireless.met();
+            met.retain(|d| ids.contains(&d.id));
+            self.look(true, device::directly(met).await).await;
+        }
+    }
+    fn seek(&mut self) {
+        let open = OPEN.load(Ordering::SeqCst);
+        let hunted: Vec<_> = self.hunted().into_iter().map(|d| d.id).collect();
+        let mut met = self.wireless.met();
+        met.retain(|d| open || d.handle.is_none() || hunted.contains(&d.id));
+        let wait = if open || !hunted.is_empty() { 60 } else { 900 };
+        let Some(found) = self.found.clone().filter(|_| !met.is_empty()) else {
+            return;
+        };
+        if self.sought.is_none_or(|t| since(t) >= Duration::from_secs(wait)) {
+            self.sought = Some(SystemTime::now());
+            tokio::spawn(device::locate(met.into_iter().map(|d| d.id).collect(), found));
         }
     }
     fn hunted(&self) -> Vec<Device> {
@@ -473,14 +500,17 @@ impl Service {
         }) {
             return Ok(Some(copy.clone()));
         }
-        let expires = d.expires(&bundle).await.unwrap_or_default();
+        let expires = d.expires(&bundle).await;
+        let known = expires.is_ok();
         let copy = Copy {
             bundle,
             version,
-            expires,
+            expires: expires.unwrap_or_default(),
             read: SystemTime::now(),
         };
-        self.copies.insert(d.id.clone(), copy.clone());
+        if known {
+            self.copies.insert(d.id.clone(), copy.clone());
+        }
         Ok(Some(copy))
     }
     fn adopt(&mut self, d: &Device, copy: &Copy) {
@@ -548,8 +578,8 @@ impl Service {
                             Ok(Some(copy)) => {
                                 expires = copy.expires;
                                 self.wireless.update(&d).await;
-                                if let Some(addr) = self.seen.get(id).filter(|_| !d.tv) {
-                                    self.wireless.meet(&d, *addr);
+                                if !d.tv && d.handle.is_some() {
+                                    self.wireless.meet(&d, self.seen.get(id).copied());
                                 }
                                 if self.signer.is_some() {
                                     if !self.plans.contains_key(id)

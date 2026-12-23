@@ -16,6 +16,7 @@ async-channel = "2.5"
 gpui-kit = "=0.7.2"
 idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "afc", "heartbeat", "installation_proxy", "misagent", "pair", "tcp"] }
 isideload = "=0.6.3"
+mdns-sd = "=0.23.0"
 plist = "1.10"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
 rootcause = "0.13"
@@ -31,7 +32,6 @@ zip = { version = "9.9", default-features = false, features = ["deflate"] }
 # Apple TV over the network without Xcode. Macs pair and install through Xcode instead.
 [target.'cfg(windows)'.dependencies]
 idevice = { version = "=0.1.68", default-features = false, features = ["amfi", "remote_pairing", "rsd", "tunnel_tcp_stack"] }
-mdns-sd = "=0.23.0"
 
 [build-dependencies]
 cc = "=1.14.0"
