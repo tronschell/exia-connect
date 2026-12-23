@@ -1,6 +1,6 @@
 # Exia Connect
 
-[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.2.2/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.2.2/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.2.2)
+[Project Exia](https://projectexia.com/) · [Mac (Apple silicon)](https://github.com/tronschell/exia-connect/releases/download/v0.2.3/Exia-Connect-macOS-arm64.zip) · [Windows (x64)](https://github.com/tronschell/exia-connect/releases/download/v0.2.3/Exia-Connect-Windows-x64.exe) · [Release notes](https://github.com/tronschell/exia-connect/releases/tag/v0.2.3)
 
 Exia Connect is a macOS and Windows utility for installing and updating Exia on Apple devices. It lives in the menu bar or taskbar: click its icon and your devices drop down on glass, with downloads, updates and automatic signature renewals.
 
@@ -14,7 +14,7 @@ Exia Connect is a macOS and Windows utility for installing and updating Exia on 
 
 ## Get started
 
-These are preview builds. The Mac installer (0.2.2) is signed and notarized. The Windows installer (0.2.2) is unsigned. From 0.1.3 on, an installed Connect downloads new versions in the background and replaces itself when nothing is installing.
+These are preview builds. The Mac installer (0.2.3) is signed and notarized. The Windows installer (0.2.3) is unsigned. From 0.1.3 on, an installed Connect downloads new versions in the background and replaces itself when nothing is installing.
 
 Open the installer and click **Install**, then click the Exia Connect icon in the menu bar or taskbar. Connect your iPhone or iPad by USB, tap **Trust**, then choose **Install**. Windows needs Apple Devices.
 
