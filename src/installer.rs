@@ -1,7 +1,7 @@
 use crate::{
     account::Account,
     device::{self, Device},
-    release::{self, Platform, Release, Transfer},
+    release::{self, Package, Platform, Release, Transfer},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -20,14 +20,42 @@ fn lock() -> Result<File> {
     )
 }
 
-pub async fn install(
+const DAY: Duration = Duration::from_secs(86400);
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub struct Away;
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Your selected device disconnected. Unlock it, reconnect and try again.")
+    }
+}
+impl std::error::Error for Away {}
+
+pub struct Ready {
+    package: Package,
+    release: Release,
+    bundle: String,
+    before: Option<(String, String)>,
+    expires: SystemTime,
+    signed: SystemTime,
+}
+impl Ready {
+    pub fn fresh(&self) -> bool {
+        crate::service::since(self.signed) < DAY
+    }
+    pub fn fits(&self, r: &Release, bundle: &str) -> bool {
+        self.fresh() && self.release == *r && self.bundle == bundle
+    }
+}
+
+pub async fn prepare(
     device: &Device,
     r: &Release,
     signer: &mut Account,
     renewing: Option<SystemTime>,
     progress: impl Fn(&'static str, Option<Transfer>),
-) -> Result<SystemTime> {
-    let refresh_only = renewing.is_some();
+) -> Result<Ready> {
     let bundle = signer.bundle();
     r.check(if device.tv {
         Platform::Tv
@@ -39,31 +67,28 @@ pub async fn install(
         "Choose a separate signing identity."
     );
     let _guard = lock()?;
-    progress("Finding It", None);
-    let mut device = device::reacquire(device).await?;
     ensure!(
         r.supports(&device.os),
         "Update your device to {} or later.",
         r.min_os
     );
-    let before = device.installed(&bundle).await?;
-    if let Some((v, b)) = &before {
-        let cmp = r.compare(v, b)?;
-        ensure!(
-            cmp != Ordering::Less,
-            "This device has a newer version. It was left untouched."
-        );
-        ensure!(
-            !refresh_only || cmp == Ordering::Equal,
-            "A new version is available. Review it before updating."
-        );
-    } else if refresh_only {
-        bail!("Exia was removed. Automatic renewal stopped.");
-    }
+    let before = if renewing.is_some() {
+        Some((r.version.clone(), r.build.clone()))
+    } else {
+        progress("Finding It", None);
+        let before = device::reacquire(device).await?.installed(&bundle).await?;
+        if let Some((v, b)) = &before {
+            ensure!(
+                r.compare(v, b)? != Ordering::Less,
+                "This device has a newer version. It was left untouched."
+            );
+        }
+        before
+    };
     let package = release::prepare(r, |n| progress("Downloading", Some(n))).await?;
     progress("Signing", None);
     let app = &package.bundle;
-    let expires = tokio::time::timeout(Duration::from_secs(180), signer.sign(&device, app))
+    let expires = tokio::time::timeout(Duration::from_secs(180), signer.sign(device, app))
         .await
         .context("Signing timed out. Check the connection to Apple and retry.")??;
     if let Some(previous) = renewing {
@@ -72,7 +97,7 @@ pub async fn install(
                 && expires
                     .duration_since(SystemTime::now())
                     .unwrap_or_default()
-                    > Duration::from_secs(3 * 86400),
+                    > 3 * DAY,
             "Apple has not issued a longer profile yet."
         );
     }
@@ -85,20 +110,43 @@ pub async fn install(
             == Some(&bundle),
         "Exia's signed app identifier changed."
     );
-    device = device::reacquire(&device).await?;
+    Ok(Ready {
+        package,
+        release: r.clone(),
+        bundle,
+        before,
+        expires,
+        signed: SystemTime::now(),
+    })
+}
+
+pub async fn deliver(
+    device: &Device,
+    ready: &Ready,
+    renewing: bool,
+    progress: impl Fn(&'static str, Option<Transfer>),
+) -> Result<SystemTime> {
+    let _guard = lock()?;
+    let (r, bundle) = (&ready.release, &ready.bundle);
     ensure!(
-        before == device.installed(&bundle).await?,
+        ready.before == device.installed(bundle).await?,
         "The installed app changed. Review it and retry."
     );
+    if renewing
+        && let Ok(Some(expires)) = device.expires(bundle).await
+        && expires + MINUTE >= ready.expires
+    {
+        return Ok(expires);
+    }
     progress("Installing", None);
-    device::transfer(&device, app).await?;
+    device::transfer(device, &ready.package.bundle).await?;
     progress("Checking", None);
     for _ in 0..5 {
-        if let Ok(Some((v, b))) = device.installed(&bundle).await
+        if let Ok(Some((v, b))) = device.installed(bundle).await
             && v == r.version
             && b == r.build
         {
-            return Ok(expires);
+            return Ok(ready.expires);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }

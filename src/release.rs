@@ -274,6 +274,18 @@ pub async fn latest(platform: Platform) -> Result<Option<Release>> {
     Ok(Some(r))
 }
 
+const TEMP: &str = "exia-connect-";
+pub fn clean() {
+    for item in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let old = item
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|t| t.as_secs() > 86400));
+        if old && item.file_name().to_str().is_some_and(|n| n.starts_with(TEMP)) {
+            let _ = std::fs::remove_dir_all(item.path());
+        }
+    }
+}
 pub struct Package {
     _temp: TempDir,
     pub bundle: PathBuf,
@@ -281,11 +293,11 @@ pub struct Package {
 pub async fn prepare(r: &Release, progress: impl Fn(Transfer)) -> Result<Package> {
     ensure!(r.platform != Platform::Mac, "Expected a device IPA.");
     r.check(r.platform)?;
-    let temp = tempfile::tempdir()?;
+    let temp = tempfile::Builder::new().prefix(TEMP).tempdir()?;
     let file = temp.path().join("Exia.ipa");
     r.fetch(&mut File::create(&file)?, progress).await?;
     let bundle = temp.path().join("Payload/Exia.app");
-    let mut archive = zip::ZipArchive::new(File::open(file)?)?;
+    let mut archive = zip::ZipArchive::new(File::open(&file)?)?;
     let mut remaining = 2_000_000_000u64;
     for i in 0..archive.len() {
         let item = archive.by_index(i)?;
@@ -300,6 +312,8 @@ pub async fn prepare(r: &Release, progress: impl Fn(Transfer)) -> Result<Package
             .context("Package too large.")?;
     }
     archive.extract(temp.path())?;
+    drop(archive);
+    std::fs::remove_file(file)?;
     let info = plist::Value::from_file(bundle.join("Info.plist"))?;
     let string = |key: &str| info.as_dictionary()?.get(key)?.as_string();
     let tv = r.platform == Platform::Tv;

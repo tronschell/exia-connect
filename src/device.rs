@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, ensure};
+use futures_util::StreamExt;
 use idevice::{
     IdeviceService,
+    heartbeat::HeartbeatClient,
     installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
     misagent::MisagentClient,
     provider::IdeviceProvider,
-    usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice},
+    usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice, UsbmuxdListenEvent},
 };
 use plist::Value;
 use std::{
@@ -32,6 +34,38 @@ impl Device {
         self.handle
             .as_ref()
             .is_some_and(|d| d.connection_type == Connection::Usb)
+    }
+    pub fn wireless(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|d| matches!(d.connection_type, Connection::Network(_)))
+    }
+    pub async fn answers(&self) -> bool {
+        let Some(handle) = self.handle.clone() else {
+            return false;
+        };
+        matches!(timeout(Duration::from_secs(6), inspect(handle)).await, Ok(Ok(Some(_))))
+    }
+    pub fn awake(&self) -> Awake {
+        Awake(self.wireless().then(|| {
+            let device = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    let _ = device.beat().await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+        }))
+    }
+    async fn beat(&self) -> Result<()> {
+        let provider = self.provider()?;
+        let mut client =
+            timeout(Duration::from_secs(8), HeartbeatClient::connect(&provider)).await??;
+        let mut wait = 15;
+        loop {
+            wait = client.get_marco(wait + 5).await?;
+            client.send_polo().await?;
+        }
     }
     pub fn provider(&self) -> Result<impl IdeviceProvider + use<>> {
         Ok(self
@@ -180,6 +214,30 @@ impl Device {
     }
 }
 
+pub struct Awake(Option<tokio::task::JoinHandle<()>>);
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+
+pub async fn watch(found: tokio::sync::mpsc::Sender<UsbmuxdDevice>) {
+    loop {
+        if let Ok(mut mux) = UsbmuxdConnection::default().await
+            && let Ok(mut events) = mux.listen().await
+        {
+            while let Some(Ok(event)) = events.next().await {
+                if let UsbmuxdListenEvent::Connected(d) = event {
+                    let _ = found.send(d).await;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 fn signed(bundle: &str) -> bool {
     bundle
         .strip_prefix(crate::release::BASE)
@@ -253,7 +311,7 @@ pub fn latest_profile(profiles: &[Vec<u8>], bundle: &str) -> Option<SystemTime> 
         .max()
 }
 
-async fn inspect(raw: UsbmuxdDevice) -> Result<Option<Device>> {
+pub async fn inspect(raw: UsbmuxdDevice) -> Result<Option<Device>> {
     let provider = raw.to_provider(UsbmuxdAddr::default(), "Exia Connect");
     let mut lock = LockdownClient::connect(&provider).await?;
     lock.start_session(&provider.get_pairing_file().await?)
