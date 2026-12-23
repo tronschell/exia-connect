@@ -42,6 +42,7 @@ enum Job {
     Pair(Device),
     All,
     Auto(bool),
+    Wireless(bool),
     #[cfg(target_os = "macos")]
     Mac(Release),
 }
@@ -100,6 +101,8 @@ pub struct View {
     warning: Option<String>,
     message: Option<String>,
     auto: bool,
+    wifi: bool,
+    login: bool,
     notify: bool,
     batch: Option<Vec<String>>,
     ready: Option<crate::update::Staged>,
@@ -198,6 +201,8 @@ impl View {
             warning: None,
             message: None,
             auto,
+            wifi: crate::wireless::preference(),
+            login: crate::startup::on(),
             notify,
             batch: None,
             ready: None,
@@ -242,6 +247,7 @@ impl View {
             cx.observe_window_activation(window, move |v, w, cx| {
                 if w.is_window_active() {
                     active = true;
+                    v.login = crate::startup::on();
                     v.check_if_stale();
                 } else if active && v.tray && !v.stays() {
                     w.defer(cx, |w, cx| retire(w, cx));
@@ -510,6 +516,7 @@ impl View {
             Job::Pair(d) => self.submit(Action::Pair(d), cx),
             Job::All => self.update_all(cx),
             Job::Auto(on) => self.submit(Action::Auto(on), cx),
+            Job::Wireless(on) => self.submit(Action::Wireless(on), cx),
             #[cfg(target_os = "macos")]
             Job::Mac(r) => self.submit(Action::DownloadMac(r), cx),
         }
@@ -1300,6 +1307,26 @@ impl View {
                 v.ask("auto", Job::Auto(*on), cx);
                 cx.notify();
             }));
+        let wifi = Switch::new("wifi")
+            .accessibility_label("Renew over Wi-Fi")
+            .color(rgb(panel::MINT))
+            .checked(self.wifi)
+            .on_click(cx.listener(|v, on: &bool, _, cx| {
+                v.wifi = *on;
+                v.ask("wifi", Job::Wireless(*on), cx);
+                cx.notify();
+            }));
+        let login = Switch::new("login")
+            .accessibility_label("Open at Login")
+            .color(rgb(panel::MINT))
+            .checked(self.login)
+            .on_click(cx.listener(|v, on: &bool, _, cx| {
+                if !crate::startup::set(*on) {
+                    v.error = Some("Couldn’t change Open at Login. Try again.".into());
+                }
+                v.login = crate::startup::on();
+                cx.notify();
+            }));
         let blocked = self.notify && notice::permission() == notice::Permission::Blocked;
         let notify = if blocked {
             let out = icon(IconName::ArrowUpRight, 15.);
@@ -1325,6 +1352,8 @@ impl View {
                 )
                 .child(auto),
             )
+            .child(panel::setting(IconName::Wifi, "Renew over Wi-Fi", None, false).child(wifi))
+            .child(panel::setting(IconName::Power, "Open at Login", None, false).child(login))
             .child(panel::setting(IconName::Bell, "Notifications", None, false).child(notify));
         let mut account = panel::tile().mt(px(8.));
         if self.teams.is_empty() {

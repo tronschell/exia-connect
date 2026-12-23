@@ -4,6 +4,7 @@ use crate::{
     installer,
     notice::{self, Known, Notices},
     release::{self, Platform, Release, Transfer},
+    wireless::Wireless,
 };
 use anyhow::{Context, Result, ensure};
 use async_channel::{Receiver, Sender};
@@ -65,6 +66,7 @@ pub enum Action {
     UpdateAll(Vec<(Device, Release)>),
     Pair(Device),
     Auto(bool),
+    Wireless(bool),
     #[cfg(target_os = "macos")]
     DownloadMac(Release),
 }
@@ -169,6 +171,7 @@ struct Service {
     updating: Option<String>,
     update_failed: Arc<AtomicBool>,
     notices: Notices,
+    wireless: Wireless,
 }
 
 // Only the user's preference goes into the settings file, never Apple credentials.
@@ -212,6 +215,7 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
                 updating: None,
                 update_failed: Arc::new(AtomicBool::new(false)),
                 notices: Notices::load(),
+                wireless: Wireless::load(),
             };
             svc.notices.started();
             match tokio::runtime::Builder::new_multi_thread()
@@ -417,6 +421,7 @@ impl Service {
                             }
                             Ok(Some(copy)) => {
                                 expires = copy.expires;
+                                self.wireless.update(&d).await;
                                 if self.signer.is_some() {
                                     if !self.plans.contains_key(id)
                                         && let Some(receipt) = saved(&copy.bundle, &d)
@@ -446,12 +451,14 @@ impl Service {
                                     if r.here {
                                         self.notices.record(&d, &r.version, r.expires);
                                     }
-                                    if self.auto {
+                                    let reach = d.tv || d.usb() || self.wireless.on();
+                                    if self.auto && reach {
                                         renewing.push(notice::key(&d));
                                     }
                                     let limit = if r.here { RENEW_HERE } else { RENEW_ELSEWHERE };
                                     if background
                                         && self.auto
+                                        && reach
                                         && plan.next_attempt.is_none_or(|t| SystemTime::now() >= t)
                                         && r.expires
                                             .duration_since(SystemTime::now())
@@ -481,7 +488,7 @@ impl Service {
         };
         self.send(Event::Devices(rows, self.notices.away(), untrusted, warning));
         self.notices
-            .due(&renewing, self.auto && self.signer.is_some());
+            .due(&renewing, self.auto && self.signer.is_some(), self.wireless.on());
         for (d, r) in due {
             self.copies.remove(d.id());
             if let Ok(Some(copy)) = self.copy(&d).await
@@ -750,6 +757,11 @@ impl Service {
             Action::Auto(enable) => {
                 self.auto = enable;
                 save_preference(enable).context("Auto-renew changed for this session only.")?;
+            }
+            Action::Wireless(enable) => {
+                let saved = self.wireless.set(enable);
+                self.scan(false).await;
+                ensure!(saved, "Renew over Wi-Fi changed for this session only.");
             }
             Action::Install(d, r) => {
                 self.install(&d, &r, None).await?;

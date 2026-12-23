@@ -29,6 +29,7 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=AppKit");
             println!("cargo:rustc-link-lib=framework=QuartzCore");
             println!("cargo:rustc-link-lib=framework=UserNotifications");
+            println!("cargo:rustc-link-lib=framework=ServiceManagement");
             println!("cargo:rerun-if-env-changed=CONNECT_ICONSET");
             if let Some(folder) = env::var_os("CONNECT_ICONSET") {
                 let folder = PathBuf::from(folder);
