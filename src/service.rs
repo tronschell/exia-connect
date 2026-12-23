@@ -1,14 +1,13 @@
 use crate::{
     account::{self, Account, Challenge},
     device::{self, Device},
-    installer::{self, Away, Ready},
+    installer::{self, Away, Changed, Ready},
     notice::{self, Known, Notices},
     release::{self, Platform, Release, Transfer},
     wireless::Wireless,
 };
 use anyhow::{Context, Result, ensure};
 use async_channel::{Receiver, Sender};
-use idevice::usbmuxd::UsbmuxdDevice;
 use isideload::{
     auth::apple_account::TwoFactorCallbackParams,
     util::{keyring_storage::KeyringStorage, storage::SideloadingStorage},
@@ -16,6 +15,7 @@ use isideload::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -116,6 +116,17 @@ struct Plan {
     missed: u32,
 }
 impl Plan {
+    fn fail(&mut self) -> u32 {
+        self.failed += 1;
+        self.wait(1800 * (1 << self.failed.min(4)));
+        self.failed
+    }
+    fn wait(&mut self, secs: u64) {
+        self.next_attempt = Some(SystemTime::now() + Duration::from_secs(secs));
+    }
+    fn new(receipt: Receipt) -> Self {
+        Self { receipt, next_attempt: None, failed: 0, missed: 0 }
+    }
     fn due(&self) -> bool {
         let limit = if self.receipt.here { RENEW_HERE } else { RENEW_ELSEWHERE };
         let left = self.receipt.expires.duration_since(SystemTime::now());
@@ -130,6 +141,7 @@ const RENEW_HERE: Duration = Duration::from_secs(RENEW_DAYS * 86400);
 const MINUTE: Duration = Duration::from_secs(60);
 const RENEW_ELSEWHERE: Duration = Duration::from_secs((RENEW_DAYS - 1) * 86400);
 const POLL: Duration = Duration::from_secs(3600);
+const GIVE_UP: Duration = Duration::from_secs(3 * 86400);
 const FRESH: Duration = Duration::from_secs(15 * 60);
 const RENEWAL_STORE: &str = "com.projectexia.connect.renewals";
 
@@ -167,6 +179,14 @@ static STOP_SIGN_IN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 pub fn stop_sign_in() {
     STOP_SIGN_IN.notify_waiters();
 }
+static OPEN: AtomicBool = AtomicBool::new(false);
+static OPENED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub fn open(yes: bool) {
+    OPEN.store(yes, Ordering::SeqCst);
+    if yes {
+        OPENED.notify_one();
+    }
+}
 struct Service {
     out: Sender<Event>,
     signer: Option<Account>,
@@ -178,6 +198,7 @@ struct Service {
     plans: HashMap<String, Plan>,
     copies: HashMap<String, Copy>,
     ready: HashMap<String, Ready>,
+    seen: HashMap<String, SocketAddr>,
     auto: bool,
     updating: Option<String>,
     update_failed: Arc<AtomicBool>,
@@ -224,6 +245,7 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
                 plans: HashMap::new(),
                 copies: HashMap::new(),
                 ready: HashMap::new(),
+                seen: HashMap::new(),
                 updating: None,
                 update_failed: Arc::new(AtomicBool::new(false)),
                 notices: Notices::load(),
@@ -261,6 +283,8 @@ impl Service {
         tokio::pin!(watch);
         let mut timer = tokio::time::interval(Duration::from_secs(12));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut hunt = tokio::time::interval(Duration::from_secs(2));
+        hunt.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
@@ -285,29 +309,79 @@ impl Service {
                         self.send(Event::Done);
                     }
                     self.scan(true).await;
+                    self.ahead().await;
                 }
+                _=OPENED.notified()=>{
+                    if self.last_check.is_some() {self.scan(true).await;}
+                },
+                _=hunt.tick(), if !self.hunted().is_empty()=>{self.hunt().await;},
                 _=&mut watch=>(),
             }
         }
     }
-    async fn arrived(&mut self, found: Vec<UsbmuxdDevice>) {
-        for raw in found {
-            let Some(receipt) = self
-                .plans
-                .get(&raw.udid)
-                .filter(|p| p.due() && self.auto && self.ready.contains_key(&raw.udid))
-                .map(|p| p.receipt.clone())
-            else {
-                continue;
-            };
-            if let Ok(Ok(Some(d))) =
-                tokio::time::timeout(Duration::from_secs(6), device::inspect(raw)).await
-                && self.reach(&d)
-            {
-                self.renew(&d, &receipt).await;
+    async fn arrived(&mut self, found: Vec<device::Seen>) {
+        for (id, addr) in found {
+            if let Some(addr) = addr {
+                self.wireless.moved(&id, addr);
+                self.seen.insert(id, addr);
             }
         }
-        self.scan(true).await;
+        if !self.hunt().await {
+            self.scan(true).await;
+        }
+    }
+    fn hunted(&self) -> Vec<Device> {
+        if !self.auto || self.signer.is_none() {
+            return vec![];
+        }
+        let met = self.wireless.met().into_iter();
+        met.filter(|d| self.ready.contains_key(d.id()))
+            .filter(|d| self.plans.get(d.id()).is_some_and(|p| p.due()))
+            .collect()
+    }
+    async fn hunt(&mut self) -> bool {
+        let hunted = self.hunted();
+        let mut found = vec![];
+        for d in device::directly(hunted).await {
+            let d = d.wake().await;
+            if let Some(r) = self.plans.get(d.id()).map(|p| p.receipt.clone()) {
+                self.renew(&d, &r).await;
+            }
+            found.push(d);
+        }
+        let any = !found.is_empty();
+        if any {
+            self.look(true, found).await;
+        }
+        any
+    }
+    async fn ahead(&mut self) {
+        let Some(bundle) = self.signer.as_ref().map(|s| s.bundle()).filter(|_| self.auto) else {
+            return;
+        };
+        for d in self.wireless.met() {
+            if !self.plans.contains_key(d.id())
+                && let Some(receipt) = saved(&bundle, &d)
+            {
+                self.plans.insert(d.id.clone(), Plan::new(receipt));
+            }
+            let Some(plan) = self.plans.get(d.id()).filter(|p| p.due()) else {
+                continue;
+            };
+            let r = plan.receipt.clone();
+            if SystemTime::now() > r.expires + GIVE_UP
+                || self.ready.get(d.id()).is_some_and(|v| v.fits(&r.version, &bundle))
+            {
+                continue;
+            }
+            let signed = self.sign(&d, &r.version, Some(r.expires), |_, _| ()).await;
+            self.send(Event::Done);
+            let Err(e) = signed else { continue };
+            let failed = self.plans.get_mut(d.id()).map_or(0, |p| p.fail());
+            if failed > 1 && self.online && !e.is::<account::Canceled>() {
+                self.notices.failed(&d, &crate::friendly::message(&e));
+            }
+        }
     }
     fn reach(&self, d: &Device) -> bool {
         d.tv || d.usb() || self.wireless.on()
@@ -431,24 +505,28 @@ impl Service {
             };
             save(&copy.bundle, d, Some(&receipt));
             self.notices.forget(d);
-            self.plans.insert(
-                d.id.clone(),
-                Plan {
-                    receipt,
-                    next_attempt: None,
-                    failed: 0,
-                    missed: 0,
-                },
-            );
+            self.plans.insert(d.id.clone(), Plan::new(receipt));
         }
     }
     async fn scan(&mut self, background: bool) {
+        let mut met = vec![];
+        if OPEN.load(Ordering::SeqCst) || !background {
+            met = device::directly(self.wireless.met()).await;
+        }
+        self.look(background, met).await;
+    }
+    async fn look(&mut self, background: bool, near: Vec<Device>) {
         let mut rows = vec![];
         let mut due = vec![];
         let mut renewing = vec![];
         let (untrusted, warning) = match device::list().await {
-            Ok(found) => {
+            Ok(mut found) => {
+                let cable = |id: &str| found.devices.iter().any(|d| d.id == id && d.usb());
+                let near: Vec<_> = near.into_iter().filter(|n| !cable(&n.id)).collect();
+                found.devices.retain(|d| !near.iter().any(|n| n.id == d.id));
+                found.devices.extend(near);
                 for d in found.devices {
+                    let d = self.straight(&d).await.hold().await;
                     let mut blocked = false;
                     let mut bundle = None;
                     let mut installed = None;
@@ -465,23 +543,19 @@ impl Service {
                                     save(&signer.bundle(), &d, None);
                                     self.notices.forget(&d);
                                 }
+                                self.wireless.part(&d);
                             }
                             Ok(Some(copy)) => {
                                 expires = copy.expires;
                                 self.wireless.update(&d).await;
+                                if let Some(addr) = self.seen.get(id).filter(|_| !d.tv) {
+                                    self.wireless.meet(&d, *addr);
+                                }
                                 if self.signer.is_some() {
                                     if !self.plans.contains_key(id)
                                         && let Some(receipt) = saved(&copy.bundle, &d)
                                     {
-                                        self.plans.insert(
-                                            id.into(),
-                                            Plan {
-                                                receipt,
-                                                next_attempt: None,
-                                                failed: 0,
-                                                missed: 0,
-                                            },
-                                        );
+                                        self.plans.insert(id.into(), Plan::new(receipt));
                                     }
                                     if self.plans.get(id).is_some_and(|p| {
                                         let r = &p.receipt.version;
@@ -514,7 +588,7 @@ impl Service {
                         }
                     }
                     rows.push(Row {
-                        device: d,
+                        device: d.rest(),
                         bundle,
                         installed,
                         expires,
@@ -540,17 +614,16 @@ impl Service {
         }
     }
     async fn renew(&mut self, d: &Device, r: &Receipt) {
-        if let Err(e) = self.install(d, &r.version, Some(r.expires)).await {
+        let result = self.install(d, &r.version, Some(r.expires)).await;
+        if let Err(e) = result.or_else(|e| e.downcast::<Changed>().map(|_| ())) {
             let away = e.is::<Away>() && d.wireless();
             if let Some(plan) = self.plans.get_mut(d.id()) {
-                let wait = if away {
+                if away {
                     plan.missed += 1;
-                    30 * (1 << plan.missed.min(5)) - 60
+                    plan.wait(30 * (1 << plan.missed.min(5)) - 60);
                 } else {
-                    plan.failed += 1;
-                    1800 * (1 << plan.failed.min(4))
-                };
-                plan.next_attempt = Some(SystemTime::now() + Duration::from_secs(wait));
+                    plan.fail();
+                }
             }
             if !away && !e.is::<account::Canceled>() {
                 let reason = crate::friendly::message(&e);
@@ -681,6 +754,7 @@ impl Service {
             )),
             Err(e) if e.is::<account::Canceled>() => (),
             Err(e) if e.is::<Away>() && d.wireless() && renewing.is_some() => (),
+            Err(e) if e.is::<Changed>() && renewing.is_some() => (),
             Err(_) => self.send(Event::Attention(d.id.clone())),
         }
         result.map(|_| ())
@@ -699,21 +773,16 @@ impl Service {
         let progress = |title: &'static str, transfer| {
             let _ = out.try_send(Event::Progress(d.id.clone(), title.into(), transfer));
         };
-        let mut awake = d.awake();
-        let mut device = d.clone();
+        let mut device = self.straight(d).await.wake().await;
         let bundle = self.signer.as_ref().context("Sign in to continue.")?.bundle();
         self.ready.retain(|_, v| v.fresh());
         if !self.ready.get(d.id()).is_some_and(|v| v.fits(r, &bundle)) {
-            self.freshen(d).await?;
-            let signer = self.signer.as_mut().context("Sign in to continue.")?;
-            let ready = installer::prepare(d, r, signer, renewing, progress).await?;
-            self.ready.insert(d.id.clone(), ready);
-            if !d.wireless() || !d.answers().await {
+            self.sign(d, r, renewing, progress).await?;
+            if !d.wireless() || !device.answers().await {
                 if renewing.is_none() {
                     progress("Finding It", None);
                 }
-                device = self.back(d, renewing.is_some()).await.ok_or(Away)?;
-                awake = device.awake();
+                device = self.back(d, renewing.is_some()).await.ok_or(Away)?.wake().await;
             }
         }
         let ready = &self.ready[d.id()];
@@ -722,7 +791,6 @@ impl Service {
             return Err(Away.into());
         }
         self.ready.remove(d.id());
-        drop(awake);
         let expires = result?;
         let receipt = Receipt {
             version: r.clone(),
@@ -732,15 +800,7 @@ impl Service {
         self.copies.remove(d.id());
         let persisted = save(&bundle, d, Some(&receipt));
         self.notices.record(d, r, expires);
-        self.plans.insert(
-            d.id.clone(),
-            Plan {
-                receipt,
-                next_attempt: None,
-                failed: 0,
-                missed: 0,
-            },
-        );
+        self.plans.insert(d.id.clone(), Plan::new(receipt));
         if !persisted {
             self.send(Event::Message(
                 "Installed. Renewal history is available for this session only.".into(),
@@ -748,10 +808,29 @@ impl Service {
         }
         Ok(expires)
     }
+    async fn sign(
+        &mut self,
+        d: &Device,
+        r: &Release,
+        renewing: Option<SystemTime>,
+        progress: impl Fn(&'static str, Option<Transfer>),
+    ) -> Result<()> {
+        self.freshen(d).await?;
+        let signer = self.signer.as_mut().context("Sign in to continue.")?;
+        let ready = installer::prepare(d, r, signer, renewing, progress).await?;
+        self.ready.insert(d.id.clone(), ready);
+        Ok(())
+    }
+    async fn straight(&self, d: &Device) -> Device {
+        let addr = self.seen.get(d.id()).filter(|_| d.wireless() && !d.direct());
+        let Some(addr) = addr else { return d.clone() };
+        let found = device::directly(vec![d.at(*addr)]).await.pop();
+        found.unwrap_or_else(|| d.clone())
+    }
     async fn back(&self, d: &Device, once: bool) -> Option<Device> {
         for _ in 0..if once || !d.wireless() { 1 } else { 30 } {
             if let Ok(device) = device::reacquire(d).await {
-                return Some(device);
+                return Some(self.straight(&device).await);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }

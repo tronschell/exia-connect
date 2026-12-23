@@ -256,6 +256,8 @@ pub fn list() -> Vec<Device> {
             devices.push(Device {
                 id: r.udid.clone(),
                 handle: None,
+                beat: None,
+                awake: None,
                 name: r.name.clone(),
                 os: r.os.clone(),
                 ipad: false,
@@ -279,6 +281,8 @@ pub fn list() -> Vec<Device> {
         devices.push(Device {
             id: format!("pair-{}", advert.identifier),
             handle: None,
+            beat: None,
+            awake: None,
             name: name.clone(),
             os: String::new(),
             ipad: false,

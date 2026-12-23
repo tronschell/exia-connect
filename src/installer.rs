@@ -31,6 +31,14 @@ impl std::fmt::Display for Away {
     }
 }
 impl std::error::Error for Away {}
+#[derive(Debug)]
+pub struct Changed;
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The installed app changed. Review it and retry.")
+    }
+}
+impl std::error::Error for Changed {}
 
 pub struct Ready {
     package: Package,
@@ -128,10 +136,7 @@ pub async fn deliver(
 ) -> Result<SystemTime> {
     let _guard = lock()?;
     let (r, bundle) = (&ready.release, &ready.bundle);
-    ensure!(
-        ready.before == device.installed(bundle).await?,
-        "The installed app changed. Review it and retry."
-    );
+    ensure!(ready.before == device.installed(bundle).await?, Changed);
     if renewing
         && let Ok(Some(expires)) = device.expires(bundle).await
         && expires + MINUTE >= ready.expires

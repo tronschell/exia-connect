@@ -1,25 +1,136 @@
 use anyhow::{Context, Result, ensure};
-use futures_util::StreamExt;
 use idevice::{
-    IdeviceService,
+    Idevice, IdeviceError, IdeviceService,
     heartbeat::HeartbeatClient,
     installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
     misagent::MisagentClient,
-    provider::IdeviceProvider,
-    usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice, UsbmuxdListenEvent},
+    pairing_file::PairingFile,
+    provider::{IdeviceProvider, UsbmuxdProvider},
+    usbmuxd::{Connection, RawPacket, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice},
 };
 use plist::Value;
 use std::{
     cmp::Ordering,
+    borrow::Cow,
+    net::{SocketAddr, SocketAddrV6},
+    pin::Pin,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
-use tokio::time::timeout;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+
+const LOCKDOWN: u16 = 62078;
+const AWAKE: u64 = 120;
+
+#[derive(Clone, Debug)]
+pub enum Handle {
+    Mux(UsbmuxdDevice),
+    Direct(String, SocketAddr),
+}
+impl Handle {
+    fn id(&self) -> &str {
+        match self {
+            Self::Mux(d) => &d.udid,
+            Self::Direct(id, _) => id,
+        }
+    }
+    fn line(&self) -> Line {
+        match self {
+            Self::Mux(d) => Line::Mux(d.to_provider(UsbmuxdAddr::default(), "Exia Connect")),
+            Self::Direct(id, addr) => Line::Direct(id.clone(), *addr),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Line {
+    Mux(UsbmuxdProvider),
+    Direct(String, SocketAddr),
+}
+type Reply<T> = Pin<Box<dyn Future<Output = Result<T, IdeviceError>> + Send>>;
+impl IdeviceProvider for Line {
+    fn connect(&self, port: u16) -> Reply<Idevice> {
+        match self {
+            Self::Mux(p) => p.connect(port),
+            Self::Direct(_, addr) => {
+                let mut addr = *addr;
+                addr.set_port(port);
+                Box::pin(async move {
+                    Ok(Idevice::new(Box::new(dial(addr, 4).await?), "Exia Connect"))
+                })
+            }
+        }
+    }
+    fn label(&self) -> &str {
+        "Exia Connect"
+    }
+    fn get_pairing_file(&self) -> Reply<PairingFile> {
+        match self {
+            Self::Mux(p) => p.get_pairing_file(),
+            Self::Direct(id, _) => {
+                let id = id.clone();
+                Box::pin(async move {
+                    UsbmuxdConnection::default().await?.get_pair_record(&id).await
+                })
+            }
+        }
+    }
+}
+async fn dial(addr: SocketAddr, secs: u64) -> std::io::Result<TcpStream> {
+    timeout(Duration::from_secs(secs), TcpStream::connect(addr))
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut)?
+}
+
+#[derive(Debug)]
+pub struct Beat(JoinHandle<()>);
+impl Drop for Beat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Assertion(Idevice);
+impl IdeviceService for Assertion {
+    fn service_name() -> Cow<'static, str> {
+        "com.apple.mobile.assertion_agent".into()
+    }
+    async fn from_stream(idevice: Idevice) -> Result<Self, IdeviceError> {
+        Ok(Self(idevice))
+    }
+}
+impl Assertion {
+    async fn ask(&mut self, secs: u64) -> Result<()> {
+        let mut ask = plist::Dictionary::new();
+        ask.insert("CommandKey".into(), "CommandCreateAssertion".into());
+        ask.insert("AssertionTypeKey".into(), "AMDPowerAssertionTypeWirelessSync".into());
+        ask.insert("AssertionNameKey".into(), "Exia Connect".into());
+        ask.insert("AssertionTimeoutKey".into(), secs.into());
+        let mut body = vec![];
+        plist::to_writer_xml(&mut body, &ask)?;
+        self.0.send_raw(&(body.len() as u32).to_be_bytes()).await?;
+        self.0.send_raw(&body).await?;
+        let size = self.0.read_raw(4).await?;
+        let size = u32::from_be_bytes([size[0], size[1], size[2], size[3]]);
+        ensure!(size < 1 << 16, "Unexpected device message.");
+        self.0.read_raw(size as usize).await?;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Device {
     pub id: String,
-    pub handle: Option<UsbmuxdDevice>,
+    pub handle: Option<Handle>,
+    pub beat: Option<Arc<Beat>>,
+    pub awake: Option<Arc<Beat>>,
     pub name: String,
     pub os: String,
     pub ipad: bool,
@@ -31,14 +142,13 @@ impl Device {
         &self.id
     }
     pub fn usb(&self) -> bool {
-        self.handle
-            .as_ref()
-            .is_some_and(|d| d.connection_type == Connection::Usb)
+        matches!(&self.handle, Some(Handle::Mux(d)) if d.connection_type == Connection::Usb)
     }
     pub fn wireless(&self) -> bool {
-        self.handle
-            .as_ref()
-            .is_some_and(|d| matches!(d.connection_type, Connection::Network(_)))
+        self.handle.is_some() && !self.usb()
+    }
+    pub fn direct(&self) -> bool {
+        matches!(&self.handle, Some(Handle::Direct(..)))
     }
     pub async fn answers(&self) -> bool {
         let Some(handle) = self.handle.clone() else {
@@ -46,33 +156,79 @@ impl Device {
         };
         matches!(timeout(Duration::from_secs(6), inspect(handle)).await, Ok(Ok(Some(_))))
     }
-    pub fn awake(&self) -> Awake {
-        Awake(self.wireless().then(|| {
-            let device = self.clone();
-            tokio::spawn(async move {
-                loop {
-                    let _ = device.beat().await;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+    pub async fn hold(&self) -> Device {
+        let Some(Handle::Direct(id, _)) = &self.handle else {
+            return self.clone();
+        };
+        if self.beat.is_some() {
+            return self.clone();
+        }
+        let (ready, on) = oneshot::channel();
+        let (device, id) = (self.clone(), id.clone());
+        let task = tokio::spawn(async move {
+            let mut ready = Some(ready);
+            loop {
+                if attached(&id).await {
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(());
+                    }
+                } else {
+                    let _ = device.pulse(&mut ready).await;
                 }
-            })
-        }))
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        let beat = Some(Arc::new(Beat(task)));
+        let _ = timeout(Duration::from_secs(4), on).await;
+        Device { beat, ..self.clone() }
     }
-    async fn beat(&self) -> Result<()> {
-        let provider = self.provider()?;
-        let mut client =
-            timeout(Duration::from_secs(8), HeartbeatClient::connect(&provider)).await??;
+    pub async fn wake(&self) -> Device {
+        let held = self.hold().await;
+        if !self.wireless() || held.awake.is_some() {
+            return held;
+        }
+        let device = held.rest();
+        let task = tokio::spawn(async move {
+            let mut asked = None;
+            loop {
+                let next = device.stay().await.ok();
+                let wait = if next.is_some() { AWAKE / 2 } else { 1 };
+                asked = next.or(asked);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+        });
+        Device { awake: Some(Arc::new(Beat(task))), ..held }
+    }
+    async fn stay(&self) -> Result<Assertion> {
+        let line = self.provider()?;
+        timeout(Duration::from_secs(8), async {
+            let mut agent = Assertion::connect(&line).await?;
+            agent.ask(AWAKE).await?;
+            Ok(agent)
+        })
+        .await?
+    }
+    pub fn at(&self, addr: SocketAddr) -> Device {
+        let handle = Some(Handle::Direct(self.id.clone(), addr));
+        Device { handle, ..self.rest() }
+    }
+    pub fn rest(&self) -> Device {
+        Device { beat: None, awake: None, ..self.clone() }
+    }
+    async fn pulse(&self, ready: &mut Option<oneshot::Sender<()>>) -> Result<()> {
+        let line = self.provider()?;
+        let mut client = timeout(Duration::from_secs(8), HeartbeatClient::connect(&line)).await??;
         let mut wait = 15;
         loop {
             wait = client.get_marco(wait + 5).await?;
             client.send_polo().await?;
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(());
+            }
         }
     }
-    pub fn provider(&self) -> Result<impl IdeviceProvider + use<>> {
-        Ok(self
-            .handle
-            .as_ref()
-            .context("Connect via USB.")?
-            .to_provider(UsbmuxdAddr::default(), "Exia Connect"))
+    pub fn provider(&self) -> Result<Line> {
+        Ok(self.handle.as_ref().context("Connect via USB.")?.line())
     }
     pub fn pairing(&self) -> bool {
         self.link.as_ref().is_some_and(|l| l.pairing)
@@ -214,28 +370,79 @@ impl Device {
     }
 }
 
-pub struct Awake(Option<tokio::task::JoinHandle<()>>);
-impl Drop for Awake {
-    fn drop(&mut self) {
-        if let Some(task) = &self.0 {
-            task.abort();
+pub type Seen = (String, Option<SocketAddr>);
+pub async fn watch(found: mpsc::Sender<Seen>) {
+    loop {
+        let _ = listen(&found).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+async fn listen(found: &mpsc::Sender<Seen>) -> Result<()> {
+    let mut mux = UsbmuxdAddr::default().to_socket().await?;
+    let mut ask = plist::Dictionary::new();
+    ask.insert("MessageType".into(), "Listen".into());
+    ask.insert("ClientVersionString".into(), "Exia Connect".into());
+    ask.insert("ProgName".into(), "Exia Connect".into());
+    ask.insert("kLibUSBMuxVersion".into(), 3.into());
+    let ask: Vec<u8> = RawPacket::new(ask, 1, 8, 1).into();
+    mux.write_all(&ask).await?;
+    loop {
+        let mut head = [0; 16];
+        mux.read_exact(&mut head).await?;
+        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]).saturating_sub(16);
+        ensure!(size < 1 << 20, "Unexpected device message.");
+        let mut body = vec![0; size as usize];
+        mux.read_exact(&mut body).await?;
+        let message: plist::Dictionary = plist::from_bytes(&body)?;
+        if message.get("MessageType").and_then(Value::as_string) == Some("Attached")
+            && let Some(seen) = address(&message)
+        {
+            let _ = found.send(seen).await;
         }
     }
 }
-
-pub async fn watch(found: tokio::sync::mpsc::Sender<UsbmuxdDevice>) {
-    loop {
-        if let Ok(mut mux) = UsbmuxdConnection::default().await
-            && let Ok(mut events) = mux.listen().await
-        {
-            while let Some(Ok(event)) = events.next().await {
-                if let UsbmuxdListenEvent::Connected(d) = event {
-                    let _ = found.send(d).await;
-                }
-            }
+async fn attached(id: &str) -> bool {
+    let found = async { UsbmuxdConnection::default().await?.get_devices().await };
+    matches!(timeout(Duration::from_secs(4), found).await, Ok(Ok(found)) if found.iter().any(|d| d.udid == id))
+}
+fn address(message: &plist::Dictionary) -> Option<Seen> {
+    let about = message.get("Properties")?.as_dictionary()?;
+    let id = about.get("SerialNumber")?.as_string()?.to_owned();
+    let Some(raw) = about.get("NetworkAddress").and_then(Value::as_data) else {
+        return Some((id, None));
+    };
+    let addr = match raw.len() {
+        28.. if raw[..2].contains(&(if cfg!(windows) { 23 } else { 30 })) => {
+            let ip: [u8; 16] = raw[8..24].try_into().ok()?;
+            let scope = u32::from_ne_bytes(raw[24..28].try_into().ok()?);
+            SocketAddrV6::new(ip.into(), LOCKDOWN, 0, scope).into()
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        8.. if raw[..2].contains(&2) => {
+            let ip: [u8; 4] = raw[4..8].try_into().ok()?;
+            SocketAddr::new(ip.into(), LOCKDOWN)
+        }
+        _ => return Some((id, None)),
+    };
+    Some((id, Some(addr)))
+}
+
+async fn direct(id: String, addr: SocketAddr) -> Option<Device> {
+    dial(addr, 1).await.ok()?;
+    let found = timeout(Duration::from_secs(6), inspect(Handle::Direct(id, addr)));
+    found.await.ok()?.ok()?
+}
+pub async fn directly(met: Vec<Device>) -> Vec<Device> {
+    let mut work = JoinSet::new();
+    for d in met {
+        if let Some(Handle::Direct(id, addr)) = d.handle {
+            work.spawn(direct(id, addr));
+        }
     }
+    let mut found = vec![];
+    while let Some(device) = work.join_next().await {
+        found.extend(device.ok().flatten());
+    }
+    found
 }
 
 fn signed(bundle: &str) -> bool {
@@ -311,8 +518,8 @@ pub fn latest_profile(profiles: &[Vec<u8>], bundle: &str) -> Option<SystemTime> 
         .max()
 }
 
-pub async fn inspect(raw: UsbmuxdDevice) -> Result<Option<Device>> {
-    let provider = raw.to_provider(UsbmuxdAddr::default(), "Exia Connect");
+pub async fn inspect(handle: Handle) -> Result<Option<Device>> {
+    let provider = handle.line();
     let mut lock = LockdownClient::connect(&provider).await?;
     lock.start_session(&provider.get_pairing_file().await?)
         .await?;
@@ -330,10 +537,12 @@ pub async fn inspect(raw: UsbmuxdDevice) -> Result<Option<Device>> {
     let name = read(lock.get_value(Some("DeviceName"), None).await?)?;
     let os = read(lock.get_value(Some("ProductVersion"), None).await?)?;
     let id = read(lock.get_value(Some("UniqueDeviceID"), None).await?)?;
-    ensure!(id == raw.udid, "The device changed. Reconnect it.");
+    ensure!(id == handle.id(), "The device changed. Reconnect it.");
     Ok(Some(Device {
         id,
-        handle: Some(raw),
+        handle: Some(handle),
+        beat: None,
+        awake: None,
         name,
         os,
         ipad,
@@ -368,12 +577,12 @@ pub async fn list() -> Result<Found> {
         Err(e) => return Err(e).context(service),
     };
     found.sort_by_key(|d| d.connection_type != Connection::Usb);
-    let mut work = tokio::task::JoinSet::new();
+    let mut work = JoinSet::new();
     for d in found {
         if matches!(d.connection_type, Connection::Usb | Connection::Network(_)) {
             work.spawn(async move {
                 let cable = d.connection_type == Connection::Usb;
-                (cable, timeout(Duration::from_secs(6), inspect(d)).await)
+                (cable, timeout(Duration::from_secs(6), inspect(Handle::Mux(d))).await)
             });
         }
     }
@@ -420,6 +629,8 @@ pub async fn list() -> Result<Found> {
                 devices.push(Device {
                     id: id.into(),
                     handle: None,
+                    beat: None,
+                    awake: None,
                     name: name.into(),
                     os: os.into(),
                     ipad,
@@ -440,6 +651,11 @@ pub async fn list() -> Result<Found> {
 }
 
 pub async fn reacquire(device: &Device) -> Result<Device> {
+    if let Some(Handle::Direct(id, addr)) = &device.handle
+        && let Some(found) = direct(id.clone(), *addr).await
+    {
+        return Ok(found);
+    }
     list()
         .await?
         .devices

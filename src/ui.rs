@@ -1657,6 +1657,7 @@ pub fn show(cx: &mut App) {
     }) {
         Ok((handle, _)) => {
             cx.global_mut::<Shell>().window = Some(handle);
+            service::open(true);
         }
         Err(e) => {
             eprintln!("Unable to open Exia Connect. {e}");
@@ -1673,6 +1674,7 @@ fn retire(window: &mut Window, cx: &mut App) {
         return;
     }
     shell.closed = Some(Instant::now());
+    service::open(false);
     let view = shell.view.clone();
     view.update(cx, |v, _| {
         if !v.stays() {
