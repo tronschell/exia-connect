@@ -64,6 +64,7 @@ pub struct View {
     send: async_channel::Sender<Action>,
     _listener: Task<()>,
     icon: Arc<Image>,
+    logo: Arc<Image>,
     panel: FocusHandle,
     page: Page,
     came: Page,
@@ -164,6 +165,10 @@ impl View {
             icon: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!(concat!(env!("OUT_DIR"), "/mark.png")).to_vec(),
+            )),
+            logo: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!(concat!(env!("OUT_DIR"), "/logo.png")).to_vec(),
             )),
             panel: cx.focus_handle(),
             page: Page::Devices,
@@ -1086,7 +1091,11 @@ impl View {
                 .pl(px(12.))
                 .text_size(px(15.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .when(cloud, |r| r.child(icon(IconName::CloudOff, 19.)))
+                .child(if cloud {
+                    icon(IconName::CloudOff, 19.).into_any_element()
+                } else {
+                    img(self.logo.clone()).flex_none().w(px(30.)).h(px(13.)).into_any_element()
+                })
                 .child(label)
                 .children(detail.map(|v| panel::mono(v, 13.)))
                 .into_any_element()

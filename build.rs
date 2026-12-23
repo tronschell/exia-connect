@@ -1,9 +1,10 @@
 use resvg::{tiny_skia, usvg};
 use std::{env, fs, path::PathBuf};
 
-fn png(mark: &usvg::Tree, size: u32) -> Vec<u8> {
-    let mut canvas = tiny_skia::Pixmap::new(size, size).unwrap();
-    let scale = size as f32 / mark.size().width();
+fn png(mark: &usvg::Tree, width: u32) -> Vec<u8> {
+    let scale = width as f32 / mark.size().width();
+    let height = (mark.size().height() * scale).round() as u32;
+    let mut canvas = tiny_skia::Pixmap::new(width, height).unwrap();
     resvg::render(
         mark,
         tiny_skia::Transform::from_scale(scale, scale),
@@ -18,6 +19,10 @@ fn main() {
         .expect("Parse Connect icon");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("mark.png"), png(&mark, 256)).unwrap();
+    println!("cargo:rerun-if-changed=assets/logo.svg");
+    let logo = usvg::Tree::from_data(include_bytes!("assets/logo.svg"), &usvg::Options::default())
+        .expect("Parse Exia logo");
+    fs::write(out.join("logo.png"), png(&logo, 60)).unwrap();
 
     let mut cc = cc::Build::new();
     match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
