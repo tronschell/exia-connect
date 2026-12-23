@@ -170,22 +170,11 @@ fn seen() -> &'static Mutex<Seen> {
     })
 }
 
-fn pick(addresses: impl Iterator<Item = IpAddr>) -> Option<IpAddr> {
-    let all: Vec<IpAddr> = addresses.collect();
-    all.iter()
-        .find(|a| a.is_ipv4())
-        .or_else(|| {
-            all.iter()
-                .find(|a| matches!(a, IpAddr::V6(v) if !v.is_unicast_link_local()))
-        })
-        .copied()
-}
-
 fn observe(ty: &str, event: ServiceEvent) {
     let mut state = seen().lock().unwrap_or_else(|e| e.into_inner());
     match event {
         ServiceEvent::ServiceResolved(s) => {
-            let Some(ip) = pick(s.addresses.iter().map(|a| a.to_ip_addr())) else {
+            let Some(ip) = crate::device::pick(s.addresses.iter().map(|a| a.to_ip_addr())) else {
                 return;
             };
             if ty == AIRPLAY {
@@ -256,6 +245,8 @@ pub fn list() -> Vec<Device> {
             devices.push(Device {
                 id: r.udid.clone(),
                 handle: None,
+                beat: None,
+                awake: None,
                 name: r.name.clone(),
                 os: r.os.clone(),
                 ipad: false,
@@ -279,6 +270,8 @@ pub fn list() -> Vec<Device> {
         devices.push(Device {
             id: format!("pair-{}", advert.identifier),
             handle: None,
+            beat: None,
+            awake: None,
             name: name.clone(),
             os: String::new(),
             ipad: false,
