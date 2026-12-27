@@ -64,7 +64,10 @@ pub fn server_down(detail: impl std::fmt::Display) -> bool {
 pub fn sign_in(code: Option<i64>, detail: impl std::fmt::Display) -> anyhow::Error {
     let text = detail.to_string().to_ascii_lowercase();
     let label = match code {
-        Some(-20101 | -20970 | -22406) => {
+        Some(-20970) => {
+            "Apple didn’t accept this email (error -20970). If it has no typo, try again later."
+        }
+        Some(-20101 | -22406) => {
             "Apple says the email or password is wrong. App-specific passwords don’t work here."
         }
         Some(-20209) => "Apple locked this account. Unlock it at iforgot.apple.com.",

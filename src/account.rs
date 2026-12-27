@@ -49,7 +49,7 @@ fn keyring() -> Box<KeyringStorage> {
     Box::new(KeyringStorage::new(STORE.into()))
 }
 
-// Since Dec 22, 2026 Apple refuses about half of all newly made machine identities, and always
+// Apple refuses some machine identities, such as those made before Connect 0.2.4, and always
 // answers the same for one identity, before it looks at the password. Another one gets through.
 // Refused tries don't count toward locking the account.
 fn apple_code(e: &rootcause::Report) -> Option<i64> {
