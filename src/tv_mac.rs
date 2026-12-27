@@ -22,6 +22,8 @@ pub fn log(step: &str) {
     }
 }
 
+pub async fn leave(_: &Device) {}
+
 pub async fn installed(_: &Device, _: &str) -> Result<Option<(String, String)>> {
     bail!("Pair your Apple TV in Xcode.")
 }

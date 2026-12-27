@@ -4,6 +4,7 @@ use crate::{
     installer::{self, Away, Changed, Ready},
     notice::{self, Known, Notices},
     release::{self, Platform, Release, Transfer},
+    tvs::Tvs,
     wireless::Wireless,
 };
 use anyhow::{Context, Result, ensure};
@@ -12,6 +13,7 @@ use isideload::{
     auth::apple_account::TwoFactorCallbackParams,
     util::{keyring_storage::KeyringStorage, storage::SideloadingStorage},
 };
+use chrono::Timelike;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -59,6 +61,7 @@ pub struct Pending {
 }
 pub enum Action {
     Check,
+    Refresh,
     Restore,
     Login(String, Zeroizing<String>, Option<Pending>),
     SignOut,
@@ -102,12 +105,13 @@ fn team_of(bundle: &str) -> Option<&str> {
 fn here() -> bool {
     true
 }
-#[derive(Clone)]
-struct Copy {
-    bundle: String,
-    version: (String, String),
-    expires: Option<SystemTime>,
-    read: SystemTime,
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+pub struct Copy {
+    pub bundle: String,
+    pub version: (String, String),
+    pub expires: Option<SystemTime>,
+    pub known: bool,
+    pub read: SystemTime,
 }
 struct Plan {
     receipt: Receipt,
@@ -128,18 +132,24 @@ impl Plan {
         Self { receipt, next_attempt: None, failed: 0, missed: 0 }
     }
     fn due(&self) -> bool {
-        let limit = if self.receipt.here { RENEW_HERE } else { RENEW_ELSEWHERE };
-        let left = self.receipt.expires.duration_since(SystemTime::now());
-        left.unwrap_or_default() <= limit
+        let tv = self.receipt.version.platform == Platform::Tv;
+        let early = if self.receipt.here { 0 } else { 1 };
+        let left = self.receipt.expires.duration_since(SystemTime::now()).unwrap_or_default();
+        left <= Duration::from_secs((renew_days(tv) - early) * 86400)
+            // Renewing can switch a sleeping TV on, so it doesn't happen at night unless Exia is about to expire.
+            && (!tv || left <= DAY || (10..21).contains(&chrono::Local::now().hour()))
             && self.next_attempt.is_none_or(|t| SystemTime::now() >= t)
     }
 }
 pub type PairReply = tokio::sync::oneshot::Sender<Option<String>>;
 // Early enough that a few bad days at Apple don't cost anyone their app.
-pub const RENEW_DAYS: u64 = 5;
-const RENEW_HERE: Duration = Duration::from_secs(RENEW_DAYS * 86400);
+const RENEW_DAYS: u64 = 5;
+const RENEW_TV_DAYS: u64 = 3;
+pub fn renew_days(tv: bool) -> u64 {
+    if tv { RENEW_TV_DAYS } else { RENEW_DAYS }
+}
+const DAY: Duration = Duration::from_secs(86400);
 const MINUTE: Duration = Duration::from_secs(60);
-const RENEW_ELSEWHERE: Duration = Duration::from_secs((RENEW_DAYS - 1) * 86400);
 const POLL: Duration = Duration::from_secs(3600);
 const GIVE_UP: Duration = Duration::from_secs(3 * 86400);
 const FRESH: Duration = Duration::from_secs(15 * 60);
@@ -187,6 +197,9 @@ pub fn open(yes: bool) {
         OPENED.notify_one();
     }
 }
+pub fn is_open() -> bool {
+    OPEN.load(Ordering::SeqCst)
+}
 struct Service {
     out: Sender<Event>,
     signer: Option<Account>,
@@ -197,6 +210,7 @@ struct Service {
     online: bool,
     plans: HashMap<String, Plan>,
     copies: HashMap<String, Copy>,
+    tvs: Tvs,
     ready: HashMap<String, Ready>,
     seen: HashMap<String, SocketAddr>,
     found: Option<tokio::sync::mpsc::Sender<device::Seen>>,
@@ -246,6 +260,7 @@ pub fn start(auto: bool) -> (Sender<Action>, Receiver<Event>) {
                 online: false,
                 plans: HashMap::new(),
                 copies: HashMap::new(),
+                tvs: Tvs::load(),
                 ready: HashMap::new(),
                 seen: HashMap::new(),
                 found: None,
@@ -487,6 +502,21 @@ impl Service {
         });
     }
     async fn copy(&mut self, d: &Device) -> Result<Option<Copy>> {
+        if !d.tv {
+            return self.read(d).await;
+        }
+        let bundle = self.signer.as_ref().map(|s| s.bundle());
+        let due = self.auto
+            && bundle.is_some()
+            && self.plans.get(d.id()).is_some_and(|p| p.due());
+        if let Some(known) = self.tvs.recall(d, bundle.as_deref(), due) {
+            return known;
+        }
+        let found = self.read(d).await;
+        self.tvs.note(d, bundle, &found);
+        found
+    }
+    async fn read(&mut self, d: &Device) -> Result<Option<Copy>> {
         let found = match self.signer.as_ref().map(|s| s.bundle()) {
             Some(bundle) => d.installed(&bundle).await?.map(|v| (bundle, v)),
             None => d.found().await?,
@@ -506,6 +536,7 @@ impl Service {
             bundle,
             version,
             expires: expires.unwrap_or_default(),
+            known,
             read: SystemTime::now(),
         };
         if known {
@@ -617,6 +648,7 @@ impl Service {
                             Err(_) => blocked = true,
                         }
                     }
+                    d.leave().await;
                     rows.push(Row {
                         device: d.rest(),
                         bundle,
@@ -817,11 +849,22 @@ impl Service {
         }
         let ready = &self.ready[d.id()];
         let result = installer::deliver(&device, ready, renewing.is_some(), progress).await;
+        device.leave().await;
         if result.is_err() && device.wireless() && !device.answers().await {
             return Err(Away.into());
         }
         self.ready.remove(d.id());
         let expires = result?;
+        if d.tv {
+            let copy = Copy {
+                bundle: bundle.clone(),
+                version: (r.version.clone(), r.build.clone()),
+                expires: Some(expires),
+                known: true,
+                read: SystemTime::now(),
+            };
+            self.tvs.note(d, Some(bundle.clone()), &Ok(Some(copy)));
+        }
         let receipt = Receipt {
             version: r.clone(),
             expires,
@@ -868,6 +911,12 @@ impl Service {
     }
     async fn handle(&mut self, action: Action) -> Result<()> {
         match action {
+            Action::Refresh => {
+                self.copies.clear();
+                self.tvs.forget();
+                self.check().await;
+                self.scan(false).await;
+            }
             Action::Check => {
                 self.copies.clear();
                 self.check().await;

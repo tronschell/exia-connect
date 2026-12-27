@@ -2153,6 +2153,7 @@ dependencies = [
  "apple-codesign-quick",
  "async-channel",
  "cc",
+ "chrono",
  "embed-resource",
  "gpui-kit",
  "idevice",

@@ -13,6 +13,7 @@ raw-window-handle = "=0.6.2"
 anyhow = "1"
 apple-codesign-quick = "=0.1.0"
 async-channel = "2.5"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui-kit = "=0.7.2"
 idevice = { version = "=0.1.68", default-features = false, features = ["ring", "usbmuxd", "afc", "heartbeat", "installation_proxy", "misagent", "pair", "tcp"] }
 isideload = "=0.6.3"
