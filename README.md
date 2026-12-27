@@ -1,5 +1,7 @@
 <p align="center"><a href="https://projectexia.com/?utm_source=github&utm_medium=listing&utm_campaign=home&utm_content=exia-connect"><img src="assets/header.png" alt="Exia Connect"></a></p>
 
+<p align="center">Sideload Exia on iPhone, iPad and Apple TV from a Mac or Windows PC, with automatic renewal</p>
+
 <p align="center">
   <a href="https://projectexia.com/?utm_source=github&utm_medium=listing&utm_campaign=home&utm_content=exia-connect#download"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/get-exia-dark.svg"><img src="assets/get-exia-light.svg" height="56" alt="Get Exia"></picture></a>
   <a href="https://github.com/tronschell/exia-connect/releases/download/v0.2.5/Exia-Connect-macOS-arm64.zip"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/mac-dark.svg"><img src="assets/mac-light.svg" height="56" alt="Mac"></picture></a>
