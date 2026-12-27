@@ -1,7 +1,9 @@
 """Asks Apple whether a new Connect sign-in gets as far as the password.
 
 It uses an address that doesn't exist, so Apple's normal answer is "entered incorrectly".
-Any other answer means Apple changed something. Needs curl, openssl and websockets.
+Apple gives that answer to every address when it doesn't like the app, so an empty address
+has to get another one. Any other answer means Apple changed something.
+Needs curl, openssl and websockets.
 """
 
 import base64
@@ -26,8 +28,14 @@ SERVERS = [
 ]
 MAC = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 AGENT = "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0"
+SERIAL = "EXIACONNECT1"
+APP = {
+    "X-Apple-Client-App-Name": "Exia Connect",
+    "X-Apple-I-Client-Bundle-Id": "com.projectexia.connect",
+}
 REFUSED = {-29004, -22410}
 WRONG_ACCOUNT = {-20970, -20101, -22406}
+NO_ADDRESS = -80002
 TRIES = 10
 CA = Path(tempfile.gettempdir()) / "apple-root.pem"
 
@@ -58,6 +66,7 @@ def apple(url, request, headers={}):
             "User-Agent": AGENT,
             "X-Xcode-Version": "27.0 (27A5218g)",
             "X-Apple-App-Info": "com.apple.gs.xcode.auth",
+            "X-Apple-I-SRL-NO": SERIAL,
             **headers,
         },
     )
@@ -99,7 +108,7 @@ def identity(server, urls):
     }
 
 
-def sign_in(machine):
+def sign_in(machine, address):
     request = {
         "A2k": os.urandom(256),
         "cpd": {
@@ -113,16 +122,20 @@ def sign_in(machine):
         },
         "o": "init",
         "ps": ["s2k", "s2k_fo"],
-        "u": f"exia-check-{secrets.token_hex(8)}@icloud.com",
+        "u": address,
     }
-    status = apple("https://gsa.apple.com/grandslam/GsService2", request).get("Status", {})
+    status = apple("https://gsa.apple.com/grandslam/GsService2", request, APP).get("Status", {})
     return status.get("ec"), status.get("em")
 
 
 def check(server, urls):
     for attempt in range(1, TRIES + 1):
-        code, text = sign_in(identity(server, urls))
+        machine = identity(server, urls)
+        code, text = sign_in(machine, f"exia-check-{secrets.token_hex(8)}@icloud.com")
         if code in WRONG_ACCOUNT:
+            empty, text = sign_in(machine, "")
+            if empty != NO_ADDRESS:
+                return f"{server}: Apple refuses every address, also right ones: {empty} {text}"
             print(f"{server}: works, attempt {attempt}")
             return None
         if code not in REFUSED:

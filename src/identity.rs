@@ -18,9 +18,29 @@ const SETTINGS: &str = "https://projectexia.com/connect/sign-in.json";
 #[serde(default)]
 pub struct Settings {
     pub servers: Vec<String>,
-    pub mac: Option<AnisetteClientInfo>,
+    pub mac: AnisetteClientInfo,
     pub refused: Vec<i64>,
     pub tries: u32,
+}
+// Apple answers "entered incorrectly" to every address when the app isn't named, and refuses every
+// machine identity made without a serial number.
+fn mac() -> AnisetteClientInfo {
+    let map = |v: &[(&str, &str)]| {
+        v.iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    };
+    AnisetteClientInfo {
+        client_info:
+            "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                .into(),
+        user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".into(),
+        headers: map(&[("X-Apple-I-SRL-NO", "EXIACONNECT1")]),
+        login_headers: map(&[
+            ("X-Apple-Client-App-Name", "Exia Connect"),
+            ("X-Apple-I-Client-Bundle-Id", "com.projectexia.connect"),
+        ]),
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -28,7 +48,7 @@ impl Default for Settings {
             servers: [SHARED[0], SHARED[1], "https://mac-ani.jkcoxson.com"]
                 .map(Into::into)
                 .into(),
-            mac: None,
+            mac: mac(),
             refused: vec![-29004, -22410],
             tries: 10,
         }
@@ -89,9 +109,6 @@ impl Settings {
             self.store(server),
             "0".to_owned(),
         )?;
-        Ok(match &self.mac {
-            Some(mac) => provider.set_client_info_override(Some(mac.clone())),
-            None => provider,
-        })
+        Ok(provider.set_client_info_override(Some(self.mac.clone())))
     }
 }
