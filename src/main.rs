@@ -19,6 +19,7 @@ mod tv;
 #[cfg(target_os = "macos")]
 #[path = "tv_mac.rs"]
 mod tv;
+mod tvs;
 mod ui;
 mod update;
 mod wireless;

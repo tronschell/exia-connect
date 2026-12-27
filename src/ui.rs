@@ -4,7 +4,7 @@ use crate::{
     notice::{self, Known},
     panel::{self, Paint, column, icon, row, spinner, state, tick, white},
     release::{Release, Transfer},
-    service::{self, Action, Config, Event, PairReply, Pending, RENEW_DAYS, Row},
+    service::{self, Action, Config, Event, PairReply, Pending, Row},
 };
 use gpui_kit::{
     assets::IconName,
@@ -610,7 +610,7 @@ impl View {
     fn due(&self, entry: &Row) -> bool {
         match self.state(entry) {
             State::Update => true,
-            State::Renew => entry.installed.is_some() && days(entry).is_none_or(|n| n <= RENEW_DAYS),
+            State::Renew => entry.installed.is_some() && days(entry).is_none_or(|n| n <= service::renew_days(entry.device.tv).into()),
             _ => false,
         }
     }
@@ -748,7 +748,7 @@ impl View {
         };
         match release.compare(v, b) {
             Ok(Ordering::Greater) => State::Update,
-            Ok(Ordering::Equal) if !self.auto || days(entry).is_none_or(|n| n <= RENEW_DAYS) => State::Renew,
+            Ok(Ordering::Equal) if !self.auto || days(entry).is_none_or(|n| n <= service::renew_days(entry.device.tv).into()) => State::Renew,
             Ok(_) => State::Current,
             Err(_) => State::Unknown,
         }
@@ -1109,7 +1109,7 @@ impl View {
                 panel::round("check", IconName::RefreshCw, "Check for Updates", 44., busy, cx)
                     .on_click(cx.listener(|v, _, _, cx| {
                         if !v.working {
-                            v.submit(Action::Check, cx);
+                            v.submit(Action::Refresh, cx);
                         }
                     })),
             )

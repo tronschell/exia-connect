@@ -362,6 +362,15 @@ async fn connect<S: RsdService>(device: &Device) -> Result<S> {
     bail!("Your Apple TV didn’t answer. Wake it and keep it on the same network.")
 }
 
+/// Closes the tunnel, so the TV is free to sleep.
+pub async fn leave(device: &Device) {
+    if let Some(link) = &device.link
+        && tunnels().lock().await.remove(&link.key).is_some()
+    {
+        log("tunnel: closed");
+    }
+}
+
 pub async fn installed(device: &Device, bundle: &str) -> Result<Option<(String, String)>> {
     let mut proxy: InstallationProxyClient = connect(device).await?;
     let apps = timeout(
@@ -549,6 +558,13 @@ async fn enrich(mut record: Record, addr: SocketAddr) -> Result<()> {
 
 fn enrich_later(record: Record, addr: SocketAddr) {
     static BUSY: Mutex<Vec<String>> = Mutex::new(vec![]);
+    static TRIED: Mutex<Option<SystemTime>> = Mutex::new(None);
+    let wait = Duration::from_secs(if crate::service::is_open() { 60 } else { 6 * 3600 });
+    let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+    if tried.is_some_and(|t| crate::service::since(t) < wait) {
+        return;
+    }
+    *tried = Some(SystemTime::now());
     let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
     if busy.contains(&record.key) {
         return;

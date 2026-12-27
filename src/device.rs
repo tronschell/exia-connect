@@ -233,6 +233,11 @@ impl Device {
     pub fn pairing(&self) -> bool {
         self.link.as_ref().is_some_and(|l| l.pairing)
     }
+    pub async fn leave(&self) {
+        if self.link.is_some() {
+            crate::tv::leave(self).await;
+        }
+    }
     pub async fn installed(&self, bundle: &str) -> Result<Option<(String, String)>> {
         if self.link.is_some() {
             return crate::tv::installed(self, bundle).await;
@@ -658,11 +663,8 @@ pub async fn list() -> Result<Found> {
                 info["osVersionNumber"].as_str(),
             ) && !devices.iter().any(|d| d.id() == id)
             {
-                // A paired TV often has an idle tunnel. Confirm reachability before offering an install.
-                if tv
-                    && link["tunnelState"] != "connected"
-                    && core_device(&["device", "info", "details", "--device", id]).is_err()
-                {
+                // Asking the TV itself opens a tunnel and can switch a sleeping one on.
+                if link["tunnelState"] == "unavailable" {
                     continue;
                 }
                 devices.push(Device {

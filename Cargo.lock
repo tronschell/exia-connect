@@ -2147,12 +2147,13 @@ dependencies = [
 
 [[package]]
 name = "exia-connect"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "apple-codesign-quick",
  "async-channel",
  "cc",
+ "chrono",
  "embed-resource",
  "gpui-kit",
  "idevice",
