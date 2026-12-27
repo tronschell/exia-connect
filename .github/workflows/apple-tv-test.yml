@@ -1,0 +1,49 @@
+name: Apple TV stays asleep
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/**
+      - native/**
+      - vendor/**
+      - Cargo.*
+      - scripts/apple-tv-test.py
+      - .github/workflows/apple-tv-test.yml
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash packaging/macos.sh debug
+      - run: python3 scripts/apple-tv-test.py "dist/Exia Connect.app"
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $env:GPUI_FXC_PATH = $fxc.FullName
+          cargo build --locked
+      - run: python -m pip install --quiet zeroconf
+      - shell: pwsh
+        run: Set-NetFirewallProfile -All -Enabled False
+      - run: python scripts/apple-tv-test.py target/debug/exia-connect.exe
