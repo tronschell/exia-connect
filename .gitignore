@@ -33,6 +33,7 @@
 *.pfx
 *.pem
 *.cer
+!vendor/isideload/src/assets/*.cer
 *.key
 *.keychain*
 *.plist
