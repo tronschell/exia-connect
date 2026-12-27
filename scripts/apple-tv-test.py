@@ -168,7 +168,7 @@ def run(app, home, tv, name, allowed):
     print(f"{name}: contacted the TV {len(asked)} times, {len(late)} of them after {START} s")
     if scans is not None:
         print(f"  looked for devices {scans} times")
-    for at, what in asked:
+    for at, what in asked[:12]:
         print(f"  {at:6.1f} s  {what}")
     problems = []
     if not alive:
