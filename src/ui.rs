@@ -610,7 +610,7 @@ impl View {
     fn due(&self, entry: &Row) -> bool {
         match self.state(entry) {
             State::Update => true,
-            State::Renew => entry.installed.is_some() && days(entry).is_none_or(|n| n <= service::renew_days(entry.device.tv)),
+            State::Renew => entry.installed.is_some() && days(entry).is_none_or(|n| n <= service::renew_days(entry.device.tv).into()),
             _ => false,
         }
     }
@@ -748,7 +748,7 @@ impl View {
         };
         match release.compare(v, b) {
             Ok(Ordering::Greater) => State::Update,
-            Ok(Ordering::Equal) if !self.auto || days(entry).is_none_or(|n| n <= service::renew_days(entry.device.tv)) => State::Renew,
+            Ok(Ordering::Equal) if !self.auto || days(entry).is_none_or(|n| n <= service::renew_days(entry.device.tv).into()) => State::Renew,
             Ok(_) => State::Current,
             Err(_) => State::Unknown,
         }

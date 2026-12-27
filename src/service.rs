@@ -135,7 +135,7 @@ impl Plan {
         let tv = self.receipt.version.platform == Platform::Tv;
         let early = if self.receipt.here { 0 } else { 1 };
         let left = self.receipt.expires.duration_since(SystemTime::now()).unwrap_or_default();
-        left <= Duration::from_secs((renew_days(tv) - early) * 86400)
+        left <= DAY * (renew_days(tv) - early)
             // Renewing can switch a sleeping TV on, so it doesn't happen at night unless Exia is about to expire.
             && (!tv || left <= DAY || (10..21).contains(&chrono::Local::now().hour()))
             && self.next_attempt.is_none_or(|t| SystemTime::now() >= t)
@@ -143,9 +143,9 @@ impl Plan {
 }
 pub type PairReply = tokio::sync::oneshot::Sender<Option<String>>;
 // Early enough that a few bad days at Apple don't cost anyone their app.
-const RENEW_DAYS: u64 = 5;
-const RENEW_TV_DAYS: u64 = 3;
-pub fn renew_days(tv: bool) -> u64 {
+const RENEW_DAYS: u32 = 5;
+const RENEW_TV_DAYS: u32 = 3;
+pub fn renew_days(tv: bool) -> u32 {
     if tv { RENEW_TV_DAYS } else { RENEW_DAYS }
 }
 const DAY: Duration = Duration::from_secs(86400);
